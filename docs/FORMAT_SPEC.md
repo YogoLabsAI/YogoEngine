@@ -1,6 +1,6 @@
 # YogoLattice `.yogo` Format Specification (`YOGOLAT1`, v1)
 
-**YogoLattice** is an open, MIT-licensed 2.0625-bit-per-weight (`E8-16bit`) vector quantization format designed specifically for **Mixture-of-Experts (MoE)** LLMs. It compresses MoE expert weights **~2.1× smaller than 4-bit** (`MXFP4` / `Q4_K`) while preserving near-4-bit reasoning, coding, and tool-calling quality — without calibration data or fine-tuning.
+**YogoLattice** is an open, MIT-licensed 2.0625-bit-per-weight (`E8-16bit`) vector quantization format designed specifically for **Mixture-of-Experts (MoE)** LLMs. It compresses MoE expert weights **~2.1× smaller than 4-bit** (`MXFP4` / `Q4_K`) while preserving near-4-bit reasoning, coding, and tool-calling quality, without calibration data or fine-tuning.
 
 ---
 
@@ -13,7 +13,7 @@ Standard low-bit formats (`Q2_K`, `IQ2`) round **one weight at a time** (scalar 
 2. **Hadamard rotation (`FWHT`):** Each MoE expert weight matrix is rotated along its input axis using a Fast Walsh-Hadamard Transform (`blk_n = K` if `K` is a power of 2, else `256`), turning heavy-tailed outlier weights into smooth Gaussian distributions.
 3. **8D $E_8$ Lattice Vector Packing:** Instead of quantizing 1 weight at a time, **8 weights are packed together into one `uint16_t` (`2.000 bpw`)** using the mathematically densest sphere packing in 8 dimensions (the half-integer $E_8$ coset $D_8 + \frac{1}{2}$), paired with one `float16` least-squares scale per 256 weights (`+0.0625 bpw` → **`2.0625 bpw` total**).
 
-At inference time, `YogoEngine` decodes 8 weights in **branchless GPU register SWAR instructions** directly inside the `__dp4a` matrix-vector kernel — zero lookup memory bottlenecks and zero calibration dataset required.
+At inference time, `YogoEngine` decodes 8 weights in **branchless GPU register SWAR instructions** directly inside the `__dp4a` matrix-vector kernel, with zero lookup memory bottlenecks and no calibration dataset required.
 
 ---
 

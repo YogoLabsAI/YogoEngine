@@ -1,6 +1,6 @@
 # YogoEngine + YogoLattice
 
-**Run huge 95B+ open-weight AI models at real-time speed on a normal consumer desktop — completely private, offline, and 12.6× faster than standard CPU offloading.**
+**Run huge 95B+ open-weight AI models at real-time speed on a normal consumer desktop. Completely private, offline, and 12.6× faster than standard CPU offloading.**
 
 - **Technical Paper (PDF):** [paper/YogoLattice_YogoEngine_Paper.pdf](paper/YogoLattice_YogoEngine_Paper.pdf)
 - **Open `.yogo` Format Spec:** [docs/FORMAT_SPEC.md](docs/FORMAT_SPEC.md)
@@ -12,13 +12,13 @@
 ## What Is This? (In Plain English)
 
 Today, running frontier open-weight AI models (like 95B+ parameter Mixture-of-Experts models) locally forces an ugly trade-off:
-- **Standard 4-bit models (`Q4_K` / `MXFP4`):** Smart, but **~50 GB+** — way too big for consumer GPUs, so they spill into system RAM and crawl at an unusable **`~3 tokens/sec`**.
+- **Standard 4-bit models (`Q4_K` / `MXFP4`):** Smart, but **~50 GB+**. That is way too big for consumer GPUs, so they spill into system RAM and crawl at an unusable **`~3 tokens/sec`**.
 - **Standard 2-bit models (`Q2_K` / `IQ2`):** Small enough to fit, but rounding weights one number at a time causes **"2-bit brain damage"** (hallucinations, broken code, garbled tool calls).
-- **Offloading engines (e.g., `llama.cpp` / Strata):** Move experts between RAM and GPU, which helps — but they still have to haul fat 4-bit weights over slow PCIe lanes.
+- **Offloading engines (e.g., `llama.cpp` / Strata):** Move experts between RAM and GPU, which helps, but they still have to haul fat 4-bit weights over slow PCIe lanes.
 
 **Yogo Labs solves this with two complementary pieces:**
 1. **`YogoLattice` (the `.yogo` compression format):** Pure post-training weight compression (no retraining or fine-tuning) that shrinks Mixture-of-Experts weights **~2.1× smaller than 4-bit (`2.06 bits/weight`)** by keeping sensitive dense layers at high precision (`Q8_0`) and packing MoE experts **8 weights at a time** into the mathematically optimal 8-dimensional $E_8$ lattice. The model fits in consumer memory **without losing its reasoning, coding, or tool-calling ability**.
-2. **`YogoEngine` (the standalone CUDA runtime):** A lightweight, pure-CUDA C++ engine (zero `llama.cpp` runtime dependency) built specifically to decode `.yogo` models directly inside GPU registers at full hardware speed — delivering **`39.1 tok/s` generation**, **`90.6 tok/s` prompt reading**, a **`128K` context window**, and a drop-in OpenAI-compatible API with tool calling and a built-in Web Chat UI on a modest dual-GPU desktop (`RTX 3080 Ti 12 GB + RTX 3060 12 GB`).
+2. **`YogoEngine` (the standalone CUDA runtime):** A lightweight, pure-CUDA C++ engine (zero `llama.cpp` runtime dependency) built specifically to decode `.yogo` models directly inside GPU registers at full hardware speed. On a modest dual-GPU desktop (`RTX 3080 Ti 12 GB + RTX 3060 12 GB`), it delivers **`39.1 tok/s` generation**, **`90.6 tok/s` prompt reading**, a **`128K` context window**, and a drop-in OpenAI-compatible API with tool calling and a built-in Web Chat UI.
 
 ![YogoLattice and YogoEngine Throughput Benchmarks](paper/fig1_yogolattice_speed.png)
 
@@ -26,19 +26,19 @@ Today, running frontier open-weight AI models (like 95B+ parameter Mixture-of-Ex
 
 ## Our 3 Core Contributions
 
-### 1. 2-Bit Geometry Compression (`YogoLattice E8-16bit`) — *56.5% Smaller*
+### 1. 2-Bit Geometry Compression (`YogoLattice E8-16bit`): *56.5% Smaller*
 Instead of compressing weights one-by-one (which wrecks model quality below ~2.5 bits), **YogoLattice** builds on Hadamard-rotated $E_8$ lattice theory (*QuIP#*, ICML 2024) to pack **8 weights together into 16 bits (`2.063 bits/weight`)** with zero calibration data:
 - Shrinks `NemoChonk-Nano-95B`'s expert weights from **`49.72 GiB` → `21.66 GiB`** in ~6 minutes.
 - Keeps **all 512/512 experts active** while actually beating 2.5-bit scalar perplexity (`8.78` WikiText-2 / `3.31` Code PPL).
 - Streams the small leftover weights directly from system RAM to GPU over PCIe 4.0 x16 at **`23.0 GB/s`** (`92%` of physical hardware speed).
 
-### 2. Custom Pure-CUDA Dual-GPU Engine (`YogoEngine`) — *12.6× Faster*
+### 2. Custom Pure-CUDA Dual-GPU Engine (`YogoEngine`): *12.6× Faster*
 Generic inference frameworks lose nearly 2× speed to CPU launch overhead, per-layer GPU-to-GPU round-trips, and redundant transforms. **YogoEngine** is written from scratch in pure CUDA C++17:
 - **Zero-split 3-Graph Dual-GPU execution:** Runs `GPU0 → GPU1 (100% VRAM, 0 slow PCIe 3.0) → GPU0` with only two `36 KB` transfers per token.
 - **Concurrent execution:** Overlaps expert streaming and attention math simultaneously across dual CUDA streams, with `10×` fewer inverse Walsh-Hadamard transforms.
 - **128K context + instant follow-ups:** Stores native `128×64` linear-attention states (`31.5 MB` total across 32 layers) and caches system/tool prompt prefixes in `~2 ms`, cutting follow-up TTFT from `6.31s` → **`0.48s`**.
 
-### 3. Smart Expert Batching & Memory Checkpoints (`YogoBatch-E8` + `YogoSpec-Ring`) — *3.3× Faster Reading*
+### 3. Smart Expert Batching & Memory Checkpoints (`YogoBatch-E8` + `YogoSpec-Ring`): *3.3× Faster Reading*
 - **Unique-expert grouping:** When reading long prompts or verifying multiple tokens at once, tokens routed to the same expert share a **single weight fetch and decode**, tripling prompt prefill to **`90.6 tok/s`** and scaling batched verification to **`79.5 tok/s`** (`B=16`).
 - **0.04 ms zero-recompute rollback:** Snapshots all 32 linear-attention layers into an inline 8-slot VRAM state ring during batched verification, enabling exact speculative rollback verified **`320/320` (100.0%) bit-exact** against single-token decoding.
 
