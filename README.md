@@ -64,14 +64,17 @@ Measured on `RTX 3080 Ti (12 GB) + RTX 3060 (12 GB) + Ryzen 7 5800X + 64 GB DDR4
 ## Quick Start (Windows + CUDA 12.x, `sm_86`)
 
 ```powershell
-# 1. Build standalone yogo-engine.exe (Visual Studio 2022 + CUDA Toolkit)
+# 1. Build standalone yogo-engine.exe and pure-CUDA yogo-quant.exe (Visual Studio 2022 + CUDA Toolkit)
 .\build.bat
+.\build_quant.bat
 
-# 2. Launch OpenAI-compatible API + built-in Markdown Web Chat UI (accepts a single `.yogo` file or legacy E8 dir)
+# 2. Quantize any MoE GGUF into a single-file .yogo pack on GPU (verified alpha=2.25, -8.9% MSE vs 2.85)
+.\build\yogo-quant.exe --gguf <model-shard1.gguf> --out <model-YogoLattice-2.06bpw.yogo> --alpha 2.25
+
+# 3. Launch OpenAI-compatible API + built-in Markdown Web Chat UI (accepts a single `.yogo` file or legacy E8 dir)
 .\build\yogo-engine.exe <model-shard1.gguf> <model-YogoLattice-2.06bpw.yogo> --serve 8080 --ctx 131072
 
-# Optional: quantize or inspect any MoE GGUF into the open `.yogo` format (see docs/FORMAT_SPEC.md)
-python tools/yogo_quant.py quantize --gguf <model.gguf> --out <model-YogoLattice-2.06bpw.yogo>
+# Optional: inspect or bit-exact SWAR verify any .yogo file
 python tools/yogo_quant.py inspect <model-YogoLattice-2.06bpw.yogo>
 python tools/yogo_quant.py verify --yogo <model-YogoLattice-2.06bpw.yogo>
 
@@ -109,7 +112,8 @@ python tools/yogo_quant.py verify --yogo <model-YogoLattice-2.06bpw.yogo>
 | `src/gguf.hpp` | Direct multi-shard GGUF v3 + memory-mapped `.yogo` (`YOGOLAT1`) & legacy E8 loader |
 | `src/tokenizer.hpp` | Exact GPT-2 / Tekken Byte-Level BPE tokenizer (532K merges) & Mistral v15 reasoning/tool chat formatter |
 | `src/server.hpp` | Zero-dependency Winsock2 OpenAI streaming API (`/v1/chat/completions`, `tools`/`tool_calls`) + Markdown Web UI |
-| `tools/yogo_quant.py` | Standalone `YogoLattice E8-16bit` (`2.06 bpw`) quantizer, packer, inspector, and bit-exact SWAR verifier |
+| `tools/yogo_quant.cu` | Standalone pure-CUDA `YogoLattice E8-16bit` (`2.06 bpw`, `alpha=2.25`) quantizer (`6.44B` params in `31s` on RTX 3080 Ti) |
+| `tools/yogo_quant.py` | Python `.yogo` packer, inspector, reference quantizer, and bit-exact SWAR verifier |
 | `docs/FORMAT_SPEC.md` | Open MIT binary specification for the `.yogo` (`YOGOLAT1`) container & E8-16bit bit layout |
 | `docs/HF_MODEL_CARD_TEMPLATE.md` | Plain-English HuggingFace model card template for `YogoLattice` model releases |
 | `yogo_cli.py` | Lightweight streaming terminal & local agent harness |

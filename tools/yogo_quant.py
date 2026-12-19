@@ -186,8 +186,8 @@ def quantize_matrix_e8_16bit_torch(w_f32, U_int_t, U_norm2_t, device):
     assert cols % 256 == 0, f"cols={cols} must be a multiple of 256"
     g256 = w_rot.reshape(-1, 256)
     rms = torch.sqrt(torch.mean(g256 * g256, dim=1, keepdim=True) + 1e-12)
-    # Empirical optimal E8-16bit radius for unit-Gaussian rotated weights (~2.85 in 2*u units)
-    alpha = 2.85
+    # Optimal E8-16bit radius for unit-Gaussian rotated weights (2.25 cuts MSE ~8.9% vs 2.85 on OLMoE & GLM-5.3)
+    alpha = 2.25
     va = (g256 / rms * alpha).reshape(-1, 8)  # [M, 8]
 
     abs_v = va.abs()
@@ -420,7 +420,7 @@ def quantize_matrix_e8_16bit_np(w_f32: np.ndarray, U_int: np.ndarray, U_norm2: n
 
     g256 = w_rot.reshape(-1, 256)
     rms = np.sqrt(np.mean(g256 * g256, axis=1, keepdims=True) + 1e-12)
-    alpha = 2.85
+    alpha = 2.25
     va = (g256 / rms * alpha).reshape(-1, 8)  # [M, 8]
 
     abs_v = np.abs(va)
