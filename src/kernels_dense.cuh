@@ -653,4 +653,104 @@ __global__ void kv_store_f16_kernel(
     }
 }
 
+// ============================================================================
+// 6. Standard Transformer MoE Kernels (Qwen3-MoE / OLMoE: QK-Norm, RoPE, GQA)
+// ============================================================================
+__global__ void vec_add_inplace_kernel(float* __restrict__ y, const float* __restrict__ x, int N) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N) y[i] += x[i];
+}
+
+// Optional RMSNorm (full-vector if norm_per_head==false, else per-head) + NeoX RoPE
+// Grid(n_head), Block(128) — assumes head_dim <= 256 (standard 64 or 128)
+__global__ void rope_neox_qknorm_kernel(
+    float*       __restrict__ x,        // [n_head * head_dim]
+    const float* __restrict__ norm_w,   // [head_dim] or [n_head * head_dim] or nullptr
+    int n_head, int head_dim, bool norm_per_head, int pos, float freq_base, float rms_eps
+) {
+    int h = blockIdx.x;
+    int tid = threadIdx.x;
+    int half_d = head_dim >> 1;
+    float* xh = x + (size_t)h * head_dim;
+
+    if (norm_w != nullptr && norm_per_head) {
+        __shared__ float s_red[4];
+        int wid = tid >> 5, lane = tid & 31;
+        float ss = 0.0f;
+        for (int i = tid; i < head_dim; i += blockDim.x) { float v = xh[i]; ss += v * v; }
+        ss = warp_sum(ss);
+        if (lane == 0) s_red[wid] = ss;
+        __syncthreads();
+        if (wid == 0) {
+            float tot = (lane < (blockDim.x >> 5)) ? s_red[lane] : 0.0f;
+            tot = warp_sum(tot);
+            if (lane == 0) s_red[0] = rsqrtf(tot / (float)head_dim + rms_eps);
+        }
+        __syncthreads();
+        float inv = s_red[0];
+        for (int i = tid; i < head_dim; i += blockDim.x) xh[i] = xh[i] * inv * norm_w[i];
+        __syncthreads();
+    }
+
+    // NeoX RoPE: pair (i, i + head_dim/2)
+    for (int i = tid; i < half_d; i += blockDim.x) {
+        float inv_freq = powf(freq_base, -2.0f * (float)i / (float)head_dim);
+        float ang = (float)pos * inv_freq;
+        float cs = cosf(ang), sn = sinf(ang);
+        float a = xh[i], b = xh[i + half_d];
+        xh[i]          = a * cs - b * sn;
+        xh[i + half_d] = a * sn + b * cs;
+    }
+}
+
+// Standard GQA Decode Attention (Grid(n_head), Block(128 or head_dim))
+__global__ void gqa_decode_kernel(
+    const float* __restrict__ Q,        // [n_head, head_dim]
+    const half*  __restrict__ K_cache,  // [max_ctx, n_head_kv * head_dim]
+    const half*  __restrict__ V_cache,  // [max_ctx, n_head_kv * head_dim]
+    float*       __restrict__ out,      // [n_head, head_dim]
+    int pos, int n_head, int n_head_kv, int head_dim, float scale
+) {
+    int seq_len = pos + 1;
+    int h = blockIdx.x;
+    int h_kv = h / (n_head / n_head_kv);
+    int d = threadIdx.x;
+    if (d >= head_dim) return;
+
+    int wid = d >> 5, lane = d & 31;
+    int n_warps = (head_dim + 31) >> 5;
+    __shared__ float s_red[8];
+    __shared__ float s_dot;
+
+    float qv = Q[(size_t)h * head_dim + d] * scale;
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float acc = 0.0f;
+    size_t kv_stride = (size_t)n_head_kv * head_dim;
+    size_t kv_off = (size_t)h_kv * head_dim + d;
+
+    for (int t = 0; t < seq_len; ++t) {
+        float kv = __half2float(K_cache[(size_t)t * kv_stride + kv_off]);
+        float w = warp_sum(qv * kv);
+        if (lane == 0) s_red[wid] = w;
+        __syncthreads();
+        if (wid == 0) {
+            float tot = (lane < n_warps) ? s_red[lane] : 0.0f;
+            tot = warp_sum(tot);
+            if (lane == 0) s_dot = tot;
+        }
+        __syncthreads();
+
+        float score = s_dot;
+        float new_max = fmaxf(m_max, score);
+        float exp_old = expf(m_max - new_max);
+        float exp_new = expf(score - new_max);
+        l_sum = l_sum * exp_old + exp_new;
+        float vv = __half2float(V_cache[(size_t)t * kv_stride + kv_off]);
+        acc = acc * exp_old + exp_new * vv;
+        m_max = new_max;
+    }
+    out[(size_t)h * head_dim + d] = acc / fmaxf(l_sum, 1e-12f);
+}
+
 } // namespace yogo

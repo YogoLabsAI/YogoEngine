@@ -28,6 +28,8 @@ enum GGMLType : uint32_t {
     GGML_F32  = 0,
     GGML_F16  = 1,
     GGML_Q8_0 = 8,
+    GGML_Q4_K = 12,
+    GGML_Q6_K = 14,
     GGML_BF16 = 30,
 };
 
@@ -47,6 +49,7 @@ struct E8ManifestEntry {
 };
 
 struct Mistral5Config {
+    std::string arch = "mistral5";
     int n_layer = 40;
     int n_embd = 3072;
     int n_vocab = 262144;
@@ -56,6 +59,7 @@ struct Mistral5Config {
     int n_streams = 3;
     float max_forget = 0.1f;
     float rms_eps = 1e-5f;
+    float rope_freq_base = 1000000.0f;
     float relu_sqr_clamp = 16.0f;
 
     // GDP-SSM
@@ -70,6 +74,8 @@ struct Mistral5Config {
     int n_expert_used = 10;
     int n_expert_latent = 768;
     int n_ff_shexp = 4096;
+    int n_head_kv_uniform = 0;
+    int n_ff_exp_uniform = 0;
     float expert_weights_scale = 3.16f;
     bool expert_weights_norm = true;
 
@@ -99,9 +105,121 @@ struct GGUFModel {
             case GGML_F32:  return n * 4;
             case GGML_F16:  return n * 2;
             case GGML_BF16: return n * 2;
-            case GGML_Q8_0: return (n / 32) * 34; // 2-byte fp16 scale + 32 int8s
+            case GGML_Q8_0: return (n / 32) * 34;  // 2-byte fp16 scale + 32 int8s
+            case GGML_Q4_K: return (n / 256) * 144;
+            case GGML_Q6_K: return (n / 256) * 210;
             default:        return 0;
         }
+    }
+
+    static inline float fp16_to_f32_host(uint16_t h) {
+        uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+        uint32_t e = (h >> 10) & 0x1Fu;
+        uint32_t m = h & 0x3FFu;
+        uint32_t f = 0;
+        if (e == 0) {
+            if (m == 0) f = s;
+            else {
+                e = 1;
+                while ((m & 0x400u) == 0) { m <<= 1; e--; }
+                m &= 0x3FFu;
+                f = s | ((e + 112) << 23) | (m << 13);
+            }
+        } else if (e == 31) {
+            f = s | 0x7F800000u | (m << 13);
+        } else {
+            f = s | ((e + 112) << 23) | (m << 13);
+        }
+        float out;
+        memcpy(&out, &f, 4);
+        return out;
+    }
+
+    static bool dequant_tensor_f32(uint32_t type, const uint8_t* raw, size_t n_elems, std::vector<float>& out) {
+        out.resize(n_elems);
+        if (type == GGML_F32) {
+            memcpy(out.data(), raw, n_elems * 4);
+            return true;
+        }
+        if (type == GGML_F16) {
+            const uint16_t* p = (const uint16_t*)raw;
+            for (size_t i = 0; i < n_elems; ++i) out[i] = fp16_to_f32_host(p[i]);
+            return true;
+        }
+        if (type == GGML_BF16) {
+            const uint16_t* p = (const uint16_t*)raw;
+            for (size_t i = 0; i < n_elems; ++i) {
+                uint32_t u = (uint32_t)p[i] << 16;
+                memcpy(&out[i], &u, 4);
+            }
+            return true;
+        }
+        if (type == GGML_Q8_0) {
+            size_t nb = n_elems / 32;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = raw + b * 34;
+                uint16_t dh; memcpy(&dh, blk, 2);
+                float d = fp16_to_f32_host(dh);
+                const int8_t* qs = (const int8_t*)(blk + 2);
+                for (int j = 0; j < 32; ++j) out[b * 32 + j] = d * (float)qs[j];
+            }
+            return true;
+        }
+        if (type == GGML_Q4_K) {
+            size_t nb = n_elems / 256;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = raw + b * 144;
+                uint16_t dh, dminh;
+                memcpy(&dh, blk, 2); memcpy(&dminh, blk + 2, 2);
+                float d = fp16_to_f32_host(dh), dmin = fp16_to_f32_host(dminh);
+                const uint8_t* sc = blk + 4;
+                const uint8_t* qs = blk + 16;
+                float* y = out.data() + b * 256;
+                int is = 0;
+                for (int j = 0; j < 256; j += 64) {
+                    uint8_t s0, m0, s1, m1;
+                    if (is < 4) { s0 = sc[is] & 63; m0 = sc[is + 4] & 63; }
+                    else { s0 = (sc[is + 4] & 0xF) | ((sc[is - 4] >> 6) << 4); m0 = (sc[is + 4] >> 4) | ((sc[is] >> 6) << 4); }
+                    int is1 = is + 1;
+                    if (is1 < 4) { s1 = sc[is1] & 63; m1 = sc[is1 + 4] & 63; }
+                    else { s1 = (sc[is1 + 4] & 0xF) | ((sc[is1 - 4] >> 6) << 4); m1 = (sc[is1 + 4] >> 4) | ((sc[is1] >> 6) << 4); }
+                    float d1 = d * s0, min1 = dmin * m0;
+                    float d2 = d * s1, min2 = dmin * m1;
+                    for (int l = 0; l < 32; ++l) y[j + l]      = d1 * (qs[l] & 0xF) - min1;
+                    for (int l = 0; l < 32; ++l) y[j + 32 + l] = d2 * (qs[l] >> 4)  - min2;
+                    qs += 32; is += 2;
+                }
+            }
+            return true;
+        }
+        if (type == GGML_Q6_K) {
+            size_t nb = n_elems / 256;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = raw + b * 210;
+                const uint8_t* ql = blk;
+                const uint8_t* qh = blk + 128;
+                const int8_t*  sc = (const int8_t*)(blk + 192);
+                uint16_t dh; memcpy(&dh, blk + 208, 2);
+                float d = fp16_to_f32_host(dh);
+                float* y = out.data() + b * 256;
+                for (int n = 0; n < 256; n += 128) {
+                    for (int l = 0; l < 32; ++l) {
+                        int is = l / 16;
+                        int8_t q1 = (int8_t)((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                        int8_t q2 = (int8_t)((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                        int8_t q3 = (int8_t)((ql[l +  0] >>  4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                        int8_t q4 = (int8_t)((ql[l + 32] >>  4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                        y[n + l +  0] = d * sc[is + 0] * q1;
+                        y[n + l + 32] = d * sc[is + 2] * q2;
+                        y[n + l + 64] = d * sc[is + 4] * q3;
+                        y[n + l + 96] = d * sc[is + 6] * q4;
+                    }
+                    ql += 64; qh += 32; sc += 8;
+                }
+            }
+            return true;
+        }
+        return false;
     }
 
     static std::string read_str(FILE* f) {
@@ -164,22 +282,44 @@ struct GGUFModel {
             for (uint64_t i = 0; i < nkv; ++i) {
                 std::string k = read_str(f);
                 uint32_t vt = 0; fread(&vt, 4, 1, f);
+                auto ends_with = [&](const char* suf) -> bool {
+                    size_t sl = strlen(suf);
+                    return k.size() >= sl && k.compare(k.size() - sl, sl, suf) == 0;
+                };
                 if (k == "general.alignment" && vt == 4) {
                     fread(&alignment, 4, 1, f);
-                } else if (si == 0 && k == "mistral5.block_count" && vt == 4) {
+                } else if (si == 0 && k == "general.architecture" && vt == 8) {
+                    cfg.arch = read_str(f);
+                } else if (si == 0 && ends_with(".block_count") && vt == 4) {
                     uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_layer = (int)v;
-                } else if (si == 0 && k == "mistral5.embedding_length" && vt == 4) {
+                } else if (si == 0 && ends_with(".embedding_length") && vt == 4) {
                     uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_embd = (int)v;
-                } else if (si == 0 && k == "mistral5.vocab_size" && vt == 4) {
+                } else if (si == 0 && ends_with(".vocab_size") && vt == 4) {
                     uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_vocab = (int)v;
-                } else if (si == 0 && k == "mistral5.attention.head_count" && vt == 4) {
+                } else if (si == 0 && ends_with(".attention.head_count") && vt == 4) {
                     uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_head = (int)v;
-                } else if (si == 0 && k == "mistral5.attention.key_length" && vt == 4) {
+                } else if (si == 0 && ends_with(".attention.head_count_kv") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_head_kv_uniform = (int)v;
+                } else if (si == 0 && ends_with(".attention.key_length") && vt == 4) {
                     uint32_t v = 0; fread(&v, 4, 1, f); cfg.d_k = (int)v;
-                } else if (si == 0 && k == "mistral5.attention.value_length" && vt == 4) {
+                } else if (si == 0 && ends_with(".attention.value_length") && vt == 4) {
                     uint32_t v = 0; fread(&v, 4, 1, f); cfg.d_v = (int)v;
-                } else if (si == 0 && k == "mistral5.attention.layer_norm_rms_epsilon" && vt == 6) {
+                } else if (si == 0 && ends_with(".attention.layer_norm_rms_epsilon") && vt == 6) {
                     fread(&cfg.rms_eps, 4, 1, f);
+                } else if (si == 0 && ends_with(".rope.freq_base") && vt == 6) {
+                    fread(&cfg.rope_freq_base, 4, 1, f);
+                } else if (si == 0 && ends_with(".expert_count") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_expert = (int)v;
+                } else if (si == 0 && ends_with(".expert_used_count") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_expert_used = (int)v;
+                } else if (si == 0 && ends_with(".expert_feed_forward_length") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_ff_exp_uniform = (int)v;
+                } else if (si == 0 && ends_with(".feed_forward_length") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); if (cfg.n_ff_exp_uniform == 0) cfg.n_ff_exp_uniform = (int)v;
+                } else if (si == 0 && k == "tokenizer.ggml.bos_token_id" && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.bos_id = (int)v;
+                } else if (si == 0 && k == "tokenizer.ggml.eos_token_id" && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.eos_id = (int)v;
                 } else if (si == 0 && k == "mistral5.expert_weights_scale" && vt == 6) {
                     fread(&cfg.expert_weights_scale, 4, 1, f);
                 } else if (si == 0 && k == "mistral5.activation.relu_sqr_clamp" && vt == 6) {
@@ -205,6 +345,7 @@ struct GGUFModel {
                 } else if (si == 0 && load_vocab && k == "tokenizer.ggml.tokens" && vt == 9) {
                     uint32_t et = 0; uint64_t cnt = 0; fread(&et, 4, 1, f); fread(&cnt, 8, 1, f);
                     vocab.resize((size_t)cnt);
+                    cfg.n_vocab = (int)cnt;
                     token_to_id.reserve((size_t)cnt * 2);
                     for (uint64_t j = 0; j < cnt; ++j) {
                         vocab[j] = read_str(f);

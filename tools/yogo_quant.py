@@ -412,8 +412,74 @@ def cmd_pack(args: argparse.Namespace) -> None:
 # ============================================================================
 # Subcommand: quantize (GGUF -> single .yogo file)
 # ============================================================================
+def quantize_matrix_e8_16bit_np(w_f32: np.ndarray, U_int: np.ndarray, U_norm2: np.ndarray) -> tuple[bytes, bytes, float]:
+    """Pure-NumPy E8-16bit quantizer for one expert matrix [rows, cols] (zero PyTorch required)."""
+    rows, cols = w_f32.shape
+    assert cols % 256 == 0, f"cols={cols} must be a multiple of 256"
+    w_rot = fwht_last_axis_np(w_f32)
+
+    g256 = w_rot.reshape(-1, 256)
+    rms = np.sqrt(np.mean(g256 * g256, axis=1, keepdims=True) + 1e-12)
+    alpha = 2.85
+    va = (g256 / rms * alpha).reshape(-1, 8)  # [M, 8]
+
+    abs_v = np.abs(va)
+    sgn_v = np.where(va >= 0, 1.0, -1.0).astype(np.float32)
+    U_f = U_int.astype(np.float32)
+
+    M = va.shape[0]
+    best_p = np.empty(M, dtype=np.int32)
+    s_best = np.empty((M, 8), dtype=np.float32)
+
+    chunk = 4096
+    for st in range(0, M, chunk):
+        ed = min(M, st + chunk)
+        av = abs_v[st:ed]
+        sv = sgn_v[st:ed]
+        dots = av @ U_f.T
+        par = (sv.astype(np.int32) @ U_int.T) & 3
+        bad = par != 0
+        min_pen = np.min(av[:, None, :] * U_f[None, :, :], axis=2)
+        eff_dots = dots - np.where(bad, 2.0 * min_pen, 0.0)
+        score = 2.0 * eff_dots - U_norm2[None, :]
+        bp = np.argmax(score, axis=1).astype(np.int32)
+        best_p[st:ed] = bp
+
+        ub = U_f[bp]
+        sb = sv.copy()
+        rows_c = np.arange(ed - st)
+        need_flip = bad[rows_c, bp]
+        if np.any(need_flip):
+            f_idx = rows_c[need_flip]
+            f_coord = np.argmin(av[f_idx] * ub[f_idx], axis=1)
+            sb[f_idx, f_coord] *= -1.0
+        s_best[st:ed] = sb
+
+    q_int = (s_best * U_f[best_p]).reshape(-1, 256)
+    scale = np.sum(g256 * q_int, axis=1, keepdims=True) / (np.sum(q_int * q_int, axis=1, keepdims=True) + 1e-12)
+    scale_f16 = scale.astype(np.float16)
+
+    w_hat = (q_int * scale_f16.astype(np.float32)).reshape(rows, cols)
+    cos = float(np.sum(w_rot * w_hat) / (np.linalg.norm(w_rot) * np.linalg.norm(w_hat) + 1e-12))
+
+    neg_bits = (s_best[:, :7] < 0).astype(np.int32)
+    shifts = np.arange(7, dtype=np.int32)
+    s7 = np.sum(neg_bits << shifts[None, :], axis=1)
+    code16 = (best_p | (s7 << 9)).astype(np.uint16).reshape(rows, cols // 8)
+    return code16.tobytes(), scale_f16.reshape(rows, cols // 256).tobytes(), cos
+
+
 def cmd_quantize(args: argparse.Namespace) -> None:
-    import torch
+    use_torch = False
+    torch = None
+    if not args.cpu:
+        try:
+            import torch as _torch
+            if _torch.cuda.is_available():
+                torch = _torch
+                use_torch = True
+        except ImportError:
+            pass
 
     # Try importing gguf dequantizer (pip `gguf` package or local basalt ggufq)
     gguf_mod = None
@@ -434,7 +500,7 @@ def cmd_quantize(args: argparse.Namespace) -> None:
     t0 = time.time()
     gguf_path = Path(args.gguf)
     out_path = Path(args.out)
-    device = torch.device("cuda:0" if (torch.cuda.is_available() and not args.cpu) else "cpu")
+    device = torch.device("cuda:0") if use_torch else "cpu (numpy)"
     print(f"[yogo-quant] Device: {device} | Source: {gguf_path}")
 
     info, exp_tensors = scan_gguf_moe_tensors(gguf_path)
@@ -443,8 +509,10 @@ def cmd_quantize(args: argparse.Namespace) -> None:
     print(f"[yogo-quant] Architecture: {info['arch']} | Found {len(exp_tensors)} MoE expert tensors across {info['shards']} shard(s)")
 
     U_int = load_e8_codebook()
-    U_int_t = torch.from_numpy(U_int).to(device)
-    U_norm2_t = torch.sum(U_int_t.to(torch.float32) ** 2, dim=1)
+    U_norm2_np = np.sum(U_int.astype(np.float32) ** 2, axis=1)
+    if use_torch:
+        U_int_t = torch.from_numpy(U_int).to(device)
+        U_norm2_t = torch.sum(U_int_t.to(torch.float32) ** 2, dim=1)
 
     total_params = sum(int(d[0]) * int(d[1]) * int(d[2]) for _, _, d, _, _ in exp_tensors)
     meta = {
@@ -481,12 +549,15 @@ def cmd_quantize(args: argparse.Namespace) -> None:
             with sp.open("rb") as sf:
                 sf.seek(abs_off)
                 raw = np.frombuffer(sf.read(int(np.prod(bshape))), dtype=np.uint8).reshape(bshape)
-            w_all = torch.from_numpy(gguf_mod.dequantize(raw, qtype).astype(np.float32, copy=False))
+            w_all_np = gguf_mod.dequantize(raw, qtype).astype(np.float32, copy=False)
 
             t_off = fout.tell()
             q_chunks, s_chunks, t_cos = [], [], []
             for e in range(ne):
-                qb, sb, c = quantize_matrix_e8_16bit_torch(w_all[e], U_int_t, U_norm2_t, device)
+                if use_torch:
+                    qb, sb, c = quantize_matrix_e8_16bit_torch(torch.from_numpy(w_all_np[e]), U_int_t, U_norm2_t, device)
+                else:
+                    qb, sb, c = quantize_matrix_e8_16bit_np(w_all_np[e], U_int, U_norm2_np)
                 q_chunks.append(qb)
                 s_chunks.append(sb)
                 t_cos.append(c)

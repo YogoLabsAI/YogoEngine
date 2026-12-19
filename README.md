@@ -101,8 +101,9 @@ python tools/yogo_quant.py verify --yogo <model-YogoLattice-2.06bpw.yogo>
 
 | File | Description |
 | :--- | :--- |
-| `src/engine.cu` | Standalone dual-GPU runtime, 3-graph WDDM CUDA Graph capture, 128K KV/SSM manager, prefix caching, and CLI |
-| `src/kernels_e8_moe.cuh` | `YogoLattice E8-16bit` 4 KB `__shared__` bit-63 parity SWAR `__dp4a` GEMV & fused FWHT super-kernels |
+| `src/engine.cu` | Standalone dual-GPU runtime, auto-dispatch (`mistral5`, `qwen3moe`, `olmoe`), 3-graph CUDA Graphs, 128K KV/SSM & CLI |
+| `src/moe_transformer.cuh` | Standard Transformer MoE engine (`qwen3moe`, `olmoe`, Mixtral-style) with GQA, QK-Norm, NeoX RoPE, SwiGLU E8-16bit & PCIe fallback |
+| `src/kernels_e8_moe.cuh` | `YogoLattice E8-16bit` 4 KB `__shared__` bit-63 parity SWAR `__dp4a` GEMV, Softmax/Sigmoid routers & fused SwiGLU/FWHT kernels |
 | `src/kernels_batch.cuh` | `YogoBatch-E8` unique-expert-grouped batched GEMM + `YogoSpec-Ring` inline 8-slot VRAM GDP-SSM ring |
 | `src/kernels_dense.cuh` | Coalesced `Q8_0`/`Q4_0` SoA GEMVs, native `128×64` GDP-SSM, NoPE MQA attention, and GPU Top-32 sampler |
 | `src/gguf.hpp` | Direct multi-shard GGUF v3 + memory-mapped `.yogo` (`YOGOLAT1`) & legacy E8 loader |

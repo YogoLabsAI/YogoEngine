@@ -354,4 +354,136 @@ __global__ void e8_weighted_reduce_ifwht_rmsnorm_fused_kernel(
     }
 }
 
+// ============================================================================
+// 6. Standard Transformer MoE Kernels (Softmax Router + Fused SwiGLU->FWHT->INT8)
+// ============================================================================
+// Grid(1), Block(256)
+__global__ void router_topk_softmax_kernel(
+    const float* __restrict__ logits,     // [n_expert] (up to 512)
+    int32_t*     __restrict__ out_ids,    // [k_used]
+    float*       __restrict__ out_weights,// [k_used]
+    int n_expert, int k_used, bool norm_w
+) {
+    __shared__ float s_p[512];
+    __shared__ float s_red[8];
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+
+    float lm = -1e30f;
+    for (int i = tid; i < n_expert; i += blockDim.x) lm = fmaxf(lm, logits[i]);
+    lm = warp_max_all(lm);
+    if (lane == 0) s_red[wid] = lm;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? s_red[lane] : -1e30f;
+        v = warp_max_all(v);
+        if (lane == 0) s_red[0] = v;
+    }
+    __syncthreads();
+    float maxv = s_red[0];
+
+    float ls = 0.0f;
+    for (int i = tid; i < n_expert; i += blockDim.x) {
+        float e = expf(logits[i] - maxv);
+        s_p[i] = e;
+        ls += e;
+    }
+    ls = warp_sum(ls);
+    if (lane == 0) s_red[wid] = ls;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? s_red[lane] : 0.0f;
+        v = warp_sum(v);
+        if (lane == 0) s_red[0] = 1.0f / fmaxf(v, 1e-12f);
+    }
+    __syncthreads();
+    float inv_sum = s_red[0];
+    for (int i = tid; i < n_expert; i += blockDim.x) s_p[i] *= inv_sum;
+    __syncthreads();
+
+    if (tid < 32) {
+        float wsum = 0.0f;
+        for (int k = 0; k < k_used; ++k) {
+            float bv = -1e30f;
+            int bi = 0;
+            for (int i = tid; i < n_expert; i += 32) {
+                float v = s_p[i];
+                if (v > bv) { bv = v; bi = i; }
+            }
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffff, bv, o);
+                int   oi = __shfl_xor_sync(0xffffffff, bi, o);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (tid == 0) {
+                out_ids[k] = bi;
+                out_weights[k] = bv;
+                wsum += bv;
+                s_p[bi] = -1e30f;
+            }
+            __syncwarp();
+        }
+        if (tid == 0 && norm_w) {
+            float mul = 1.0f / fmaxf(wsum, 1e-12f);
+            for (int k = 0; k < k_used; ++k) out_weights[k] *= mul;
+        }
+    }
+}
+
+// Fuses SiLU(gate) * up -> FWHT -> INT8 quant for E8 down_exps (Grid(k_used), Block(256))
+__global__ void e8_swiglu_fwht_quant_kernel(
+    const float* __restrict__ gate_in,    // [k_used, F]
+    const float* __restrict__ up_in,      // [k_used, F]
+    int8_t*      __restrict__ out_rot_i8, // [k_used, F]
+    float*       __restrict__ out_scales, // [k_used]
+    int F
+) {
+    extern __shared__ float s[];
+    float* red = s + F;
+    int slot = blockIdx.x;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const float* gi = gate_in + (size_t)slot * F;
+    const float* ui = up_in   + (size_t)slot * F;
+    int8_t* xo = out_rot_i8 + (size_t)slot * F;
+
+    for (int i = tid; i < F; i += blockDim.x) {
+        float g = gi[i];
+        s[i] = (g / (1.0f + expf(-g))) * ui[i];
+    }
+    __syncthreads();
+    fwht_shared_inplace(s, F, tid, blockDim.x);
+
+    float am = 0.0f;
+    for (int i = tid; i < F; i += blockDim.x) am = fmaxf(am, fabsf(s[i]));
+    am = warp_max_all(am);
+    if (lane == 0) red[wid] = am;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? red[lane] : 0.0f;
+        v = warp_max_all(v);
+        if (lane == 0) { red[0] = fmaxf(v, 1e-8f) / 127.0f; out_scales[slot] = red[0]; }
+    }
+    __syncthreads();
+    float inv_sc = 1.0f / red[0];
+    for (int i = tid; i < F; i += blockDim.x) {
+        int q = __float2int_rn(s[i] * inv_sc);
+        xo[i] = (int8_t)max(-127, min(127, q));
+    }
+}
+
+// Weighted sum of K expert outputs added directly to residual x_inout[D]
+__global__ void e8_weighted_reduce_add_kernel(
+    const float* __restrict__ down_out, // [k_used, D]
+    const float* __restrict__ weights,  // [k_used]
+    float*       __restrict__ x_inout,  // [D]
+    int k_used, int D
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < D) {
+        float acc = 0.0f;
+        for (int k = 0; k < k_used; ++k) acc += weights[k] * down_out[(size_t)k * D + i];
+        x_inout[i] += acc;
+    }
+}
+
 } // namespace yogo

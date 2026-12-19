@@ -12,6 +12,7 @@
 #include "kernels_dense.cuh"
 #include "kernels_e8_moe.cuh"
 #include "kernels_batch.cuh"
+#include "moe_transformer.cuh"
 
 #include <chrono>
 #include <cstdio>
@@ -1230,6 +1231,21 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--dense-q8") == 0) dense_q8 = true;
         else if (strcmp(argv[i], "--bench-batch") == 0) bench_batch = true;
         else if (strcmp(argv[i], "--bench-spec") == 0) bench_spec = true;
+    }
+
+    // Auto-dispatch Standard Transformer MoE (Qwen3-MoE / OLMoE) vs Hybrid GDP-SSM MoE (Mistral 5 / NemoChonk)
+    {
+        yogo::GGUFModel probe;
+        if (!probe.load_gguf(gguf, false)) return 1;
+        if (probe.cfg.arch == "qwen3moe" || probe.cfg.arch == "olmoe") {
+            yogo::TransformerMoEEngine moe;
+            auto t0 = std::chrono::steady_clock::now();
+            if (!moe.init(gguf, e8, max_ctx)) return 1;
+            double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            printf("[YogoEngine-MoE] Total load time: %.2fs | Context: %d\n\n", load_s, max_ctx);
+            moe.run_bench(n_gen, prompt);
+            return 0;
+        }
     }
 
     yogo::YogoEngine eng;
