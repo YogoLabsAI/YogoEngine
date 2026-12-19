@@ -1,18 +1,24 @@
 # YogoEngine + YogoLattice
 
-**Run 95B reasoning models at real-time speed on a consumer desktop — private, offline, and 12.6× faster than standard CPU offload.**
+**Run huge 95B+ open-weight AI models at real-time speed on a normal consumer desktop — completely private, offline, and 12.6× faster than standard CPU offloading.**
 
 - **Technical Paper (PDF):** [paper/YogoLattice_YogoEngine_Paper.pdf](paper/YogoLattice_YogoEngine_Paper.pdf)
+- **Open `.yogo` Format Spec:** [docs/FORMAT_SPEC.md](docs/FORMAT_SPEC.md)
 - **Research Page:** [https://yogolabs.io/#research](https://yogolabs.io/#research)
 - **License:** MIT
 
 ---
 
-## The Problem We Solved
+## What Is This? (In Plain English)
 
-Frontier open-weight Mixture-of-Experts (MoE) models like **NemoChonk-Nano-95B-A7B** (95 billion parameters, 512 routed experts) normally require `$10,000+` server GPUs — or crawl at an unusable **`3.1 tok/s`** when offloaded to desktop RAM on standard engines like `llama.cpp`.
+Today, running frontier open-weight AI models (like 95B+ parameter Mixture-of-Experts models) locally forces an ugly trade-off:
+- **Standard 4-bit models (`Q4_K` / `MXFP4`):** Smart, but **~50 GB+** — way too big for consumer GPUs, so they spill into system RAM and crawl at an unusable **`~3 tokens/sec`**.
+- **Standard 2-bit models (`Q2_K` / `IQ2`):** Small enough to fit, but rounding weights one number at a time causes **"2-bit brain damage"** (hallucinations, broken code, garbled tool calls).
+- **Offloading engines (e.g., `llama.cpp` / Strata):** Move experts between RAM and GPU, which helps — but they still have to haul fat 4-bit weights over slow PCIe lanes.
 
-**YogoEngine** solves this on a modest consumer desktop (`RTX 3080 Ti 12 GB + RTX 3060 12 GB + 64 GB DDR4`) with **zero `llama.cpp` runtime dependency**, delivering **`39.1 tok/s` live generation**, **`90.6 tok/s` prompt reading**, and a full **`128K` context window** with an OpenAI-compatible API and native tool calling.
+**Yogo Labs solves this with two complementary pieces:**
+1. **`YogoLattice` (the `.yogo` compression format):** Pure post-training weight compression (no retraining or fine-tuning) that shrinks Mixture-of-Experts weights **~2.1× smaller than 4-bit (`2.06 bits/weight`)** by keeping sensitive dense layers at high precision (`Q8_0`) and packing MoE experts **8 weights at a time** into the mathematically optimal 8-dimensional $E_8$ lattice. The model fits in consumer memory **without losing its reasoning, coding, or tool-calling ability**.
+2. **`YogoEngine` (the standalone CUDA runtime):** A lightweight, pure-CUDA C++ engine (zero `llama.cpp` runtime dependency) built specifically to decode `.yogo` models directly inside GPU registers at full hardware speed — delivering **`39.1 tok/s` generation**, **`90.6 tok/s` prompt reading**, a **`128K` context window**, and a drop-in OpenAI-compatible API with tool calling and a built-in Web Chat UI on a modest dual-GPU desktop (`RTX 3080 Ti 12 GB + RTX 3060 12 GB`).
 
 ![YogoLattice and YogoEngine Throughput Benchmarks](paper/fig1_yogolattice_speed.png)
 
@@ -61,8 +67,13 @@ Measured on `RTX 3080 Ti (12 GB) + RTX 3060 (12 GB) + Ryzen 7 5800X + 64 GB DDR4
 # 1. Build standalone yogo-engine.exe (Visual Studio 2022 + CUDA Toolkit)
 .\build.bat
 
-# 2. Launch OpenAI-compatible API + built-in Markdown Web Chat UI (128K context, tool calling)
-.\build\yogo-engine.exe <NemoChonk-Nano-95B-shard1.gguf> <e8_dir> --serve 8080 --ctx 131072
+# 2. Launch OpenAI-compatible API + built-in Markdown Web Chat UI (accepts a single `.yogo` file or legacy E8 dir)
+.\build\yogo-engine.exe <model-shard1.gguf> <model-YogoLattice-2.06bpw.yogo> --serve 8080 --ctx 131072
+
+# Optional: quantize or inspect any MoE GGUF into the open `.yogo` format (see docs/FORMAT_SPEC.md)
+python tools/yogo_quant.py quantize --gguf <model.gguf> --out <model-YogoLattice-2.06bpw.yogo>
+python tools/yogo_quant.py inspect <model-YogoLattice-2.06bpw.yogo>
+python tools/yogo_quant.py verify --yogo <model-YogoLattice-2.06bpw.yogo>
 
 # Optional: enable LAN access + API key auth
 .\build\yogo-engine.exe <NemoChonk-Nano-95B-shard1.gguf> <e8_dir> --serve 8080 --ctx 131072 --host-all --api-key YOUR_KEY
@@ -94,8 +105,11 @@ Measured on `RTX 3080 Ti (12 GB) + RTX 3060 (12 GB) + Ryzen 7 5800X + 64 GB DDR4
 | `src/kernels_e8_moe.cuh` | `YogoLattice E8-16bit` 4 KB `__shared__` bit-63 parity SWAR `__dp4a` GEMV & fused FWHT super-kernels |
 | `src/kernels_batch.cuh` | `YogoBatch-E8` unique-expert-grouped batched GEMM + `YogoSpec-Ring` inline 8-slot VRAM GDP-SSM ring |
 | `src/kernels_dense.cuh` | Coalesced `Q8_0`/`Q4_0` SoA GEMVs, native `128×64` GDP-SSM, NoPE MQA attention, and GPU Top-32 sampler |
-| `src/gguf.hpp` | Direct multi-shard GGUF v3 + memory-mapped `YogoLattice E8` loader |
+| `src/gguf.hpp` | Direct multi-shard GGUF v3 + memory-mapped `.yogo` (`YOGOLAT1`) & legacy E8 loader |
 | `src/tokenizer.hpp` | Exact GPT-2 / Tekken Byte-Level BPE tokenizer (532K merges) & Mistral v15 reasoning/tool chat formatter |
 | `src/server.hpp` | Zero-dependency Winsock2 OpenAI streaming API (`/v1/chat/completions`, `tools`/`tool_calls`) + Markdown Web UI |
+| `tools/yogo_quant.py` | Standalone `YogoLattice E8-16bit` (`2.06 bpw`) quantizer, packer, inspector, and bit-exact SWAR verifier |
+| `docs/FORMAT_SPEC.md` | Open MIT binary specification for the `.yogo` (`YOGOLAT1`) container & E8-16bit bit layout |
+| `docs/HF_MODEL_CARD_TEMPLATE.md` | Plain-English HuggingFace model card template for `YogoLattice` model releases |
 | `yogo_cli.py` | Lightweight streaming terminal & local agent harness |
 | `paper/` | Technical report PDF & 300-DPI benchmark figures |

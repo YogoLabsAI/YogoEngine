@@ -255,15 +255,65 @@ struct GGUFModel {
         return true;
     }
 
-    bool load_e8_dir(const std::string& e8_dir) {
-        std::ifstream mf(e8_dir + "/manifest.txt");
-        if (!mf.is_open()) { fprintf(stderr, "[YogoEngine] Cannot open %s/manifest.txt\n", e8_dir.c_str()); return false; }
+    bool load_e8_dir(const std::string& e8_path) {
+        // Support BOTH single-file `.yogo` (YOGOLAT1) packs AND legacy `manifest.txt + plane0.yhbp` dirs!
+        DWORD attrs = GetFileAttributesA(e8_path.c_str());
+        bool is_file = (attrs != INVALID_FILE_ATTRIBUTES) && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+
+        if (is_file) {
+            HANDLE hf = CreateFileA(e8_path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf == INVALID_HANDLE_VALUE) { fprintf(stderr, "[YogoEngine] Cannot open %s\n", e8_path.c_str()); return false; }
+            LARGE_INTEGER fsz{};
+            GetFileSizeEx(hf, &fsz);
+            mmap_e8_size = (size_t)fsz.QuadPart;
+            HANDLE hmap = CreateFileMappingA(hf, NULL, PAGE_READONLY, 0, 0, NULL);
+            mmap_e8 = (const uint8_t*)MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0);
+            CloseHandle(hmap);
+            CloseHandle(hf);
+            if (!mmap_e8 || mmap_e8_size < 64 || memcmp(mmap_e8, "YOGOLAT1", 8) != 0) {
+                fprintf(stderr, "[YogoEngine] Invalid .yogo container: %s\n", e8_path.c_str());
+                return false;
+            }
+            struct YogoHeader {
+                char magic[8];
+                uint32_t version, flags;
+                uint64_t n_tensors, meta_offset, meta_size, table_offset, data_offset, reserved;
+            };
+            struct YogoEntry {
+                char name[64];
+                uint32_t cols, rows, ne, group_size;
+                uint64_t abs_offset, qbytes, sbytes, reserved;
+            };
+            YogoHeader hdr{};
+            memcpy(&hdr, mmap_e8, sizeof(hdr));
+            const uint8_t* tbl = mmap_e8 + hdr.table_offset;
+            for (uint64_t i = 0; i < hdr.n_tensors; ++i) {
+                YogoEntry ent{};
+                memcpy(&ent, tbl + i * sizeof(YogoEntry), sizeof(ent));
+                std::string nm(ent.name, strnlen(ent.name, 64));
+                E8ManifestEntry e{};
+                e.cols = (int)ent.cols;
+                e.rows = (int)ent.rows;
+                e.ne = (int)ent.ne;
+                e.off0 = (size_t)ent.abs_offset;
+                e.qbytes = (size_t)ent.qbytes;
+                e.sbytes = (size_t)ent.sbytes;
+                e.off1 = 0;
+                e8_manifest[nm] = e;
+            }
+            printf("[YogoEngine] Mapped YogoLattice (.yogo v%u): %zu MoE tensors | %.2f GiB\n",
+                   hdr.version, e8_manifest.size(), mmap_e8_size / (1024.0 * 1024.0 * 1024.0));
+            return true;
+        }
+
+        std::ifstream mf(e8_path + "/manifest.txt");
+        if (!mf.is_open()) { fprintf(stderr, "[YogoEngine] Cannot open %s/manifest.txt\n", e8_path.c_str()); return false; }
         std::string nm;
         E8ManifestEntry e{};
         while (mf >> nm >> e.cols >> e.rows >> e.ne >> e.off0 >> e.qbytes >> e.sbytes >> e.off1) {
             e8_manifest[nm] = e;
         }
-        std::string p0 = e8_dir + "/plane0.yhbp";
+        std::string p0 = e8_path + "/plane0.yhbp";
         HANDLE hf = CreateFileA(p0.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (hf == INVALID_HANDLE_VALUE) { fprintf(stderr, "[YogoEngine] Cannot open %s\n", p0.c_str()); return false; }
         LARGE_INTEGER fsz{};
