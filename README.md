@@ -9,7 +9,7 @@
 
 ---
 
-## What Is This? (In Plain English)
+## Overview
 
 Today, running frontier open-weight AI models (like 95B+ parameter Mixture-of-Experts models) locally forces an ugly trade-off:
 - **Standard 4-bit models (`Q4_K` / `MXFP4`):** Smart, but **~50 GB+**. That is way too big for consumer GPUs, so they spill into system RAM and crawl at an unusable **`~3 tokens/sec`**.
