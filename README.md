@@ -1,56 +1,101 @@
-# YogoEngine + YogoLattice E8-16bit
+# YogoEngine + YogoLattice
 
-**Standalone pure-CUDA dual-GPU inference engine** (zero `llama.cpp` / `ggml` runtime dependency) engineered for running **95B 512-expert MoE models** (`NemoChonk-Nano-95B-A7B`, Mistral 5) at **39.06 tok/s lossless decode** and **90.6 tok/s batched prefill** with **128K context** on modest consumer hardware (`RTX 3080 Ti 12 GB + RTX 3060 12 GB + 64 GB DDR4`).
+**Run 95B reasoning models at real-time speed on a consumer desktop — private, offline, and 12.6× faster than standard CPU offload.**
 
 - **Technical Paper (PDF):** [paper/YogoLattice_YogoEngine_Paper.pdf](paper/YogoLattice_YogoEngine_Paper.pdf)
-- **Website:** [https://yogolabs.io](https://yogolabs.io)
+- **Research Page:** [https://yogolabs.io/#research](https://yogolabs.io/#research)
 - **License:** MIT
 
-![YogoLattice and YogoEngine Benchmarks](paper/fig1_yogolattice_speed.png)
+---
 
-## Verified Benchmarks (`NemoChonk-Nano-95B-A7B`, 512/512 Experts Alive)
+## The Problem We Solved
 
-Measured on a consumer desktop (`RTX 3080 Ti 12 GB + RTX 3060 12 GB + Ryzen 7 5800X + 64 GB DDR4-3200`, Windows 11, CUDA 12.5):
+Frontier open-weight Mixture-of-Experts (MoE) models like **NemoChonk-Nano-95B-A7B** (95 billion parameters, 512 routed experts) normally require `$10,000+` server GPUs — or crawl at an unusable **`3.1 tok/s`** when offloaded to desktop RAM on standard engines like `llama.cpp`.
 
-| Engine / Configuration | MoE Precision | Dense Precision | MoE Size | Decode `tok/s` | Speedup vs CPU | Quality (Wiki / Code PPL) |
-| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
-| Stock `llama.cpp` CPU MoE | MXFP4 (`4.25 bpw`) | `Q8_0` | 49.72 GiB | `3.11 tok/s` | `1.00×` | `7.07 / 2.82` (ref) |
-| Stock `llama.cpp` Dual-GPU | MXFP4 (`4.25 bpw`) | `Q8_0` | 49.72 GiB | `9.80 tok/s` | `3.15×` | `7.07 / 2.82` (ref) |
-| `llama_yogo` + YogoHBP v5 | Scalar `2.50 bpw` | `Q8_0` | 26.25 GiB | `17.78 tok/s` | `5.72×` | `8.80 / 3.36` |
-| `llama_yogo` + YogoLattice E8 | **E8-16bit (`2.063 bpw`)** | `Q8_0` | **21.66 GiB** | `23.36 tok/s` | `7.51×` | **`8.78 / 3.31`** |
-| **YogoEngine v2.1 (Pure CUDA)** | **E8-16bit (`2.063 bpw`)** | **`Q8_0`** | **21.66 GiB** | **`39.06 tok/s`** | **`12.56×`** | **100% lossless E8** |
-| **YogoEngine v3.4 (Hybrid MLPs)** | **E8-16bit (`2.063 bpw`)** | `Q8_0` Attn/GDP/LM + `Q4_0` MLPs | **21.66 GiB** | **`36.63 tok/s`** | **`11.78×`** | **Crisp CoT & C code** |
-| **YogoBatch-E8 (`B=16`)** | **Unique-Expert-Grouped E8** | `Q8_0 + Q4_0` | **21.66 GiB** | **`79.5–90.6 tok/s`** | **`25–29×`** | **`8/8` & `320/320` exact** |
+**YogoEngine** solves this on a modest consumer desktop (`RTX 3080 Ti 12 GB + RTX 3060 12 GB + 64 GB DDR4`) with **zero `llama.cpp` runtime dependency**, delivering **`39.1 tok/s` live generation**, **`90.6 tok/s` prompt reading**, and a full **`128K` context window** with an OpenAI-compatible API and native tool calling.
 
-![Quality Pareto and Falsification](paper/fig2_yogolattice_pareto_spec.png)
+![YogoLattice and YogoEngine Throughput Benchmarks](paper/fig1_yogolattice_speed.png)
 
-## Key Architectural Innovations
+---
 
-1. **YogoLattice E8-16bit (`2.063 bpw`):** Building on Hadamard-rotated $E_8$ lattice quantization (*QuIP#*, Tseng et al. ICML 2024), packs 8 FWHT-rotated weights into 16 bits decoded branchlessly via a `4 KB` `__shared__`-memory LUT with bit-63 precomputed parity (`src/kernels_e8_moe.cuh`). Shrinks 95B MoE storage `-56.5%` (49.72 → 21.66 GiB) with zero calibration data.
-2. **Zero-Split PCIe 4.0 GPU-Direct Streaming:** Spilled experts stream from pinned host RAM directly into `GPU0` (PCIe 4.0 x16) at **`23.0 GB/s`** (`92%` of physical PCIe peak), eliminating CPU DDR4 compute.
-3. **Standalone Pure-CUDA Runtime (`src/engine.cu`):**
-   - **3 Single-GPU WDDM CUDA Graphs** (`GPU0[0..14] → GPU1[15..29] (100% VRAM, 0 PCIe 3.0) → GPU0[30..39+LM]`).
-   - **Dual-Stream Shortcut MoE Overlap** running routed E8 MoE concurrently with native `128×64` Gated DeltaProduct (GDP-SSM) linear attention.
-   - **Linearity-Exploited Super-Kernels:** `10×` fewer inverse FWHTs across top-10 experts + fused `iFWHT → ReLU² → FWHT_quant`.
-   - **128K Context (`131,072` tokens)** + `31.5 MB` GDP-SSM Prefix State Caching (`TTFT 6.31s → 0.48s`).
-4. **YogoBatch-E8 & YogoSpec-Ring (`src/kernels_batch.cuh`):** Unique-expert-grouped batched E8 GEMM (`79.5 tok/s` verify, `90.6 tok/s` prefill at `B=16`) + an inline 8-slot VRAM GDP-SSM state ring for **40-µs zero-recompute speculative rollback**, verified **320/320 (100.0%) bit-exact**.
-5. **OpenAI-Compatible Server & Lightweight CLI (`src/server.hpp`, `yogo_cli.py`):** Full streaming SSE, Mistral v15 `tools`/`tool_calls`, API key auth, GFM Markdown Web Chat UI, and a zero-dependency terminal harness.
+## Our 3 Core Contributions
 
-## Build & Run (Windows + CUDA 12.x, `sm_86`)
+### 1. 2-Bit Geometry Compression (`YogoLattice E8-16bit`) — *56.5% Smaller*
+Instead of compressing weights one-by-one (which wrecks model quality below ~2.5 bits), **YogoLattice** builds on Hadamard-rotated $E_8$ lattice theory (*QuIP#*, ICML 2024) to pack **8 weights together into 16 bits (`2.063 bits/weight`)** with zero calibration data:
+- Shrinks `NemoChonk-Nano-95B`'s expert weights from **`49.72 GiB` → `21.66 GiB`** in ~6 minutes.
+- Keeps **all 512/512 experts active** while actually beating 2.5-bit scalar perplexity (`8.78` WikiText-2 / `3.31` Code PPL).
+- Streams the small leftover weights directly from system RAM to GPU over PCIe 4.0 x16 at **`23.0 GB/s`** (`92%` of physical hardware speed).
+
+### 2. Custom Pure-CUDA Dual-GPU Engine (`YogoEngine`) — *12.6× Faster*
+Generic inference frameworks lose nearly 2× speed to CPU launch overhead, per-layer GPU-to-GPU round-trips, and redundant transforms. **YogoEngine** is written from scratch in pure CUDA C++17:
+- **Zero-split 3-Graph Dual-GPU execution:** Runs `GPU0 → GPU1 (100% VRAM, 0 slow PCIe 3.0) → GPU0` with only two `36 KB` transfers per token.
+- **Concurrent execution:** Overlaps expert streaming and attention math simultaneously across dual CUDA streams, with `10×` fewer inverse Walsh-Hadamard transforms.
+- **128K context + instant follow-ups:** Stores native `128×64` linear-attention states (`31.5 MB` total across 32 layers) and caches system/tool prompt prefixes in `~2 ms`, cutting follow-up TTFT from `6.31s` → **`0.48s`**.
+
+### 3. Smart Expert Batching & Memory Checkpoints (`YogoBatch-E8` + `YogoSpec-Ring`) — *3.3× Faster Reading*
+- **Unique-expert grouping:** When reading long prompts or verifying multiple tokens at once, tokens routed to the same expert share a **single weight fetch and decode**, tripling prompt prefill to **`90.6 tok/s`** and scaling batched verification to **`79.5 tok/s`** (`B=16`).
+- **0.04 ms zero-recompute rollback:** Snapshots all 32 linear-attention layers into an inline 8-slot VRAM state ring during batched verification, enabling exact speculative rollback verified **`320/320` (100.0%) bit-exact** against single-token decoding.
+
+![YogoLattice Memory Compression and Quality Preservation](paper/fig2_yogolattice_quality_memory.png)
+
+---
+
+## Verified Benchmarks (`NemoChonk-Nano-95B-A7B`, 512/512 Experts)
+
+Measured on `RTX 3080 Ti (12 GB) + RTX 3060 (12 GB) + Ryzen 7 5800X + 64 GB DDR4-3200` (Windows 11, CUDA 12.5):
+
+| System / Breakthrough | MoE Format | Throughput (95B) | Speedup vs CPU | Quality (Wiki / Code PPL) |
+| :--- | :--- | :---: | :---: | :--- |
+| Stock `llama.cpp` CPU MoE offload | MXFP4 (`49.7 GiB`) | `3.11 tok/s` | `1.00×` | `7.07 / 2.82` (baseline) |
+| Stock `llama.cpp` Dual-GPU split | MXFP4 (`49.7 GiB`) | `9.80 tok/s` | `3.15×` | `7.07 / 2.82` (baseline) |
+| `YogoHBP v5` (`llama_yogo`) | `2.50 bpw` (`26.3 GiB`) | `17.78 tok/s` | `5.72×` | `8.80 / 3.36` |
+| `YogoLattice E8` + PCIe 4.0 (`llama_yogo`) | `2.06 bpw` (`21.7 GiB`) | `23.36 tok/s` | `7.51×` | **`8.78 / 3.31`** |
+| **YogoEngine (Pure CUDA + 3 Graphs)** | **`2.06 bpw` (`21.7 GiB`)** | **`39.06 tok/s`** | **`12.56×`** | **Lossless E8 · 128K ctx** |
+| **YogoBatch-E8 + YogoSpec-Ring (`B=16`)** | **Grouped E8 + SSM Ring** | **`79.5–90.6 tok/s`** | **`25–29×`** | **`8/8` & `320/320` bit-exact** |
+
+---
+
+## Quick Start (Windows + CUDA 12.x, `sm_86`)
 
 ```powershell
-# Build yogo-engine.exe (requires Visual Studio 2022 + CUDA Toolkit)
+# 1. Build standalone yogo-engine.exe (Visual Studio 2022 + CUDA Toolkit)
 .\build.bat
 
-# Benchmark 128-token decode
-.\build\yogo-engine.exe <NemoChonk-Nano-95B-shard1.gguf> <e8_dir> --bench 128
-
-# Benchmark B=1..16 YogoBatch-E8 scaling & exactness
-.\build\yogo-engine.exe <NemoChonk-Nano-95B-shard1.gguf> <e8_dir> --bench-batch
-
-# Benchmark YogoSpec-Ring 320/320 bit-exact SSM rollback
-.\build\yogo-engine.exe <NemoChonk-Nano-95B-shard1.gguf> <e8_dir> --bench-spec --bench 320
-
-# Serve OpenAI API + Web Chat UI (128K context, tools, streaming)
+# 2. Launch OpenAI-compatible API + built-in Markdown Web Chat UI (128K context, tool calling)
 .\build\yogo-engine.exe <NemoChonk-Nano-95B-shard1.gguf> <e8_dir> --serve 8080 --ctx 131072
+
+# Optional: enable LAN access + API key auth
+.\build\yogo-engine.exe <NemoChonk-Nano-95B-shard1.gguf> <e8_dir> --serve 8080 --ctx 131072 --host-all --api-key YOUR_KEY
+
+# Optional: connect with the ultra-lightweight terminal harness
+.\yogo.bat
 ```
+
+### Verification & Benchmark Flags
+
+```powershell
+# 128-token single-stream decode benchmark
+.\build\yogo-engine.exe <shard1.gguf> <e8_dir> --bench 128
+
+# B=1..16 YogoBatch-E8 scaling & 8/8 exactness check
+.\build\yogo-engine.exe <shard1.gguf> <e8_dir> --bench-batch
+
+# 320-token YogoSpec-Ring zero-recompute SSM rollback exactness check
+.\build\yogo-engine.exe <shard1.gguf> <e8_dir> --bench-spec --bench 320
+```
+
+---
+
+## Repository Structure
+
+| File | Description |
+| :--- | :--- |
+| `src/engine.cu` | Standalone dual-GPU runtime, 3-graph WDDM CUDA Graph capture, 128K KV/SSM manager, prefix caching, and CLI |
+| `src/kernels_e8_moe.cuh` | `YogoLattice E8-16bit` 4 KB `__shared__` bit-63 parity SWAR `__dp4a` GEMV & fused FWHT super-kernels |
+| `src/kernels_batch.cuh` | `YogoBatch-E8` unique-expert-grouped batched GEMM + `YogoSpec-Ring` inline 8-slot VRAM GDP-SSM ring |
+| `src/kernels_dense.cuh` | Coalesced `Q8_0`/`Q4_0` SoA GEMVs, native `128×64` GDP-SSM, NoPE MQA attention, and GPU Top-32 sampler |
+| `src/gguf.hpp` | Direct multi-shard GGUF v3 + memory-mapped `YogoLattice E8` loader |
+| `src/tokenizer.hpp` | Exact GPT-2 / Tekken Byte-Level BPE tokenizer (532K merges) & Mistral v15 reasoning/tool chat formatter |
+| `src/server.hpp` | Zero-dependency Winsock2 OpenAI streaming API (`/v1/chat/completions`, `tools`/`tool_calls`) + Markdown Web UI |
+| `yogo_cli.py` | Lightweight streaming terminal & local agent harness |
+| `paper/` | Technical report PDF & 300-DPI benchmark figures |
