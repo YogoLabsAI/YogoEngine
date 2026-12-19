@@ -1,0 +1,295 @@
+#pragma once
+// YogoEngine — Standalone Multi-Shard GGUF v3 + YogoLattice E8-16bit Loader (Zero external deps!)
+// Copyright (c) 2026 Yogo Labs (MIT License)
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace yogo {
+
+enum GGMLType : uint32_t {
+    GGML_F32  = 0,
+    GGML_F16  = 1,
+    GGML_Q8_0 = 8,
+    GGML_BF16 = 30,
+};
+
+struct TensorInfo {
+    std::string name;
+    std::string shard_path;
+    int64_t dims[4] = {1, 1, 1, 1};
+    int n_dims = 0;
+    uint32_t type = 0;
+    uint64_t abs_offset = 0;
+    size_t nbytes = 0;
+};
+
+struct E8ManifestEntry {
+    int cols = 0, rows = 0, ne = 0;
+    size_t off0 = 0, qbytes = 0, sbytes = 0, off1 = 0;
+};
+
+struct Mistral5Config {
+    int n_layer = 40;
+    int n_embd = 3072;
+    int n_vocab = 262144;
+    int n_head = 16;
+    int d_k = 256;
+    int d_v = 256;
+    int n_streams = 3;
+    float max_forget = 0.1f;
+    float rms_eps = 1e-5f;
+    float relu_sqr_clamp = 16.0f;
+
+    // GDP-SSM
+    int ssm_d_conv = 4;
+    int ssm_d_inner = 1536;
+    int ssm_d_state = 128;
+    int ssm_h = 24;
+    int gdp_p = 3;
+
+    // MoE
+    int n_expert = 512;
+    int n_expert_used = 10;
+    int n_expert_latent = 768;
+    int n_ff_shexp = 4096;
+    float expert_weights_scale = 3.16f;
+    bool expert_weights_norm = true;
+
+    int n_head_kv[64] = {0};
+    int n_ff_dense[64] = {0};
+    int n_ff_exp[64] = {0};
+
+    int bos_id = 1;
+    int eos_id = 2;
+};
+
+struct GGUFModel {
+    Mistral5Config cfg;
+    std::unordered_map<std::string, TensorInfo> tensors;
+    std::vector<std::string> vocab;
+    std::unordered_map<std::string, int> token_to_id;
+    std::unordered_map<std::string, int> merge_ranks;
+
+    // Memory-mapped YogoLattice E8 plane0.yhbp
+    const uint8_t* mmap_e8 = nullptr;
+    size_t mmap_e8_size = 0;
+    std::unordered_map<std::string, E8ManifestEntry> e8_manifest;
+
+    static size_t calc_nbytes(uint32_t type, int64_t ne0, int64_t ne1, int64_t ne2) {
+        size_t n = (size_t)ne0 * (size_t)ne1 * (size_t)ne2;
+        switch (type) {
+            case GGML_F32:  return n * 4;
+            case GGML_F16:  return n * 2;
+            case GGML_BF16: return n * 2;
+            case GGML_Q8_0: return (n / 32) * 34; // 2-byte fp16 scale + 32 int8s
+            default:        return 0;
+        }
+    }
+
+    static std::string read_str(FILE* f) {
+        uint64_t n = 0;
+        fread(&n, 8, 1, f);
+        std::string s(n, '\0');
+        if (n > 0) fread(&s[0], 1, n, f);
+        return s;
+    }
+
+    static size_t kv_fixed_sz(uint32_t vt) {
+        switch (vt) {
+            case 0: case 1: case 7: return 1;
+            case 2: case 3: return 2;
+            case 4: case 5: case 6: return 4;
+            case 10: case 11: case 12: return 8;
+            default: return 0;
+        }
+    }
+
+    static void skip_kv(FILE* f, uint32_t vt) {
+        size_t sz = kv_fixed_sz(vt);
+        if (sz) { _fseeki64(f, (long long)sz, SEEK_CUR); return; }
+        if (vt == 8) { read_str(f); return; }
+        if (vt == 9) {
+            uint32_t et = 0; uint64_t cnt = 0;
+            fread(&et, 4, 1, f); fread(&cnt, 8, 1, f);
+            size_t esz = kv_fixed_sz(et);
+            if (esz) _fseeki64(f, (long long)(cnt * esz), SEEK_CUR);
+            else for (uint64_t i = 0; i < cnt; ++i) skip_kv(f, et);
+        }
+    }
+
+    bool load_gguf(const std::string& shard1_path, bool load_vocab = true) {
+        namespace fs = std::filesystem;
+        fs::path s1(shard1_path);
+        std::vector<fs::path> shards;
+        std::string fn = s1.filename().string();
+        auto pos = fn.find("-00001-of-");
+        if (pos != std::string::npos) {
+            std::string prefix = fn.substr(0, pos);
+            for (auto& p : fs::directory_iterator(s1.parent_path())) {
+                std::string nm = p.path().filename().string();
+                if (nm.rfind(prefix, 0) == 0 && nm.find("-of-") != std::string::npos && p.path().extension() == ".gguf")
+                    shards.push_back(p.path());
+            }
+            std::sort(shards.begin(), shards.end());
+        } else {
+            shards.push_back(s1);
+        }
+
+        for (size_t si = 0; si < shards.size(); ++si) {
+            FILE* f = fopen(shards[si].string().c_str(), "rb");
+            if (!f) { fprintf(stderr, "[YogoEngine] Cannot open %s\n", shards[si].string().c_str()); return false; }
+            char mg[4]; fread(mg, 1, 4, f);
+            uint32_t ver = 0; uint64_t nt = 0, nkv = 0;
+            fread(&ver, 4, 1, f); fread(&nt, 8, 1, f); fread(&nkv, 8, 1, f);
+            uint32_t alignment = 32;
+
+            for (uint64_t i = 0; i < nkv; ++i) {
+                std::string k = read_str(f);
+                uint32_t vt = 0; fread(&vt, 4, 1, f);
+                if (k == "general.alignment" && vt == 4) {
+                    fread(&alignment, 4, 1, f);
+                } else if (si == 0 && k == "mistral5.block_count" && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_layer = (int)v;
+                } else if (si == 0 && k == "mistral5.embedding_length" && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_embd = (int)v;
+                } else if (si == 0 && k == "mistral5.vocab_size" && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_vocab = (int)v;
+                } else if (si == 0 && k == "mistral5.attention.head_count" && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_head = (int)v;
+                } else if (si == 0 && k == "mistral5.attention.key_length" && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.d_k = (int)v;
+                } else if (si == 0 && k == "mistral5.attention.value_length" && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.d_v = (int)v;
+                } else if (si == 0 && k == "mistral5.attention.layer_norm_rms_epsilon" && vt == 6) {
+                    fread(&cfg.rms_eps, 4, 1, f);
+                } else if (si == 0 && k == "mistral5.expert_weights_scale" && vt == 6) {
+                    fread(&cfg.expert_weights_scale, 4, 1, f);
+                } else if (si == 0 && k == "mistral5.activation.relu_sqr_clamp" && vt == 6) {
+                    fread(&cfg.relu_sqr_clamp, 4, 1, f);
+                } else if (si == 0 && k == "mistral5.attention.head_count_kv" && vt == 9) {
+                    uint32_t et = 0; uint64_t cnt = 0; fread(&et, 4, 1, f); fread(&cnt, 8, 1, f);
+                    for (uint64_t j = 0; j < cnt; ++j) {
+                        uint32_t v = 0; fread(&v, 4, 1, f);
+                        if (j < 64) cfg.n_head_kv[j] = (int)v;
+                    }
+                } else if (si == 0 && k == "mistral5.feed_forward_length" && vt == 9) {
+                    uint32_t et = 0; uint64_t cnt = 0; fread(&et, 4, 1, f); fread(&cnt, 8, 1, f);
+                    for (uint64_t j = 0; j < cnt; ++j) {
+                        uint32_t v = 0; fread(&v, 4, 1, f);
+                        if (j < 64) cfg.n_ff_dense[j] = (int)v;
+                    }
+                } else if (si == 0 && k == "mistral5.expert_feed_forward_length" && vt == 9) {
+                    uint32_t et = 0; uint64_t cnt = 0; fread(&et, 4, 1, f); fread(&cnt, 8, 1, f);
+                    for (uint64_t j = 0; j < cnt; ++j) {
+                        uint32_t v = 0; fread(&v, 4, 1, f);
+                        if (j < 64) cfg.n_ff_exp[j] = (int)v;
+                    }
+                } else if (si == 0 && load_vocab && k == "tokenizer.ggml.tokens" && vt == 9) {
+                    uint32_t et = 0; uint64_t cnt = 0; fread(&et, 4, 1, f); fread(&cnt, 8, 1, f);
+                    vocab.resize((size_t)cnt);
+                    token_to_id.reserve((size_t)cnt * 2);
+                    for (uint64_t j = 0; j < cnt; ++j) {
+                        vocab[j] = read_str(f);
+                        token_to_id[vocab[j]] = (int)j;
+                    }
+                } else if (si == 0 && load_vocab && k == "tokenizer.ggml.merges" && vt == 9) {
+                    uint32_t et = 0; uint64_t cnt = 0; fread(&et, 4, 1, f); fread(&cnt, 8, 1, f);
+                    merge_ranks.reserve((size_t)cnt * 2);
+                    for (uint64_t j = 0; j < cnt; ++j) {
+                        std::string m = read_str(f);
+                        merge_ranks[std::move(m)] = (int)j;
+                    }
+                } else {
+                    skip_kv(f, vt);
+                }
+            }
+
+            std::vector<TensorInfo> local_t;
+            local_t.reserve((size_t)nt);
+            for (uint64_t i = 0; i < nt; ++i) {
+                TensorInfo ti;
+                ti.name = read_str(f);
+                ti.shard_path = shards[si].string();
+                uint32_t nd = 0; fread(&nd, 4, 1, f);
+                ti.n_dims = (int)nd;
+                for (uint32_t d = 0; d < nd; ++d) {
+                    uint64_t dim = 1; fread(&dim, 8, 1, f);
+                    if (d < 4) ti.dims[d] = (int64_t)dim;
+                }
+                uint64_t off = 0;
+                fread(&ti.type, 4, 1, f);
+                fread(&off, 8, 1, f);
+                ti.abs_offset = off;
+                ti.nbytes = calc_nbytes(ti.type, ti.dims[0], ti.dims[1], ti.dims[2]);
+                local_t.push_back(std::move(ti));
+            }
+            uint64_t cur = (uint64_t)_ftelli64(f);
+            uint64_t data_start = ((cur + alignment - 1) / alignment) * alignment;
+            fclose(f);
+
+            for (auto& ti : local_t) {
+                ti.abs_offset += data_start;
+                tensors[ti.name] = std::move(ti);
+            }
+        }
+        printf("[YogoEngine] Loaded GGUF metadata: %zu tensors across %zu shard(s) | L=%d D=%d V=%d\n",
+               tensors.size(), shards.size(), cfg.n_layer, cfg.n_embd, cfg.n_vocab);
+        return true;
+    }
+
+    bool load_e8_dir(const std::string& e8_dir) {
+        std::ifstream mf(e8_dir + "/manifest.txt");
+        if (!mf.is_open()) { fprintf(stderr, "[YogoEngine] Cannot open %s/manifest.txt\n", e8_dir.c_str()); return false; }
+        std::string nm;
+        E8ManifestEntry e{};
+        while (mf >> nm >> e.cols >> e.rows >> e.ne >> e.off0 >> e.qbytes >> e.sbytes >> e.off1) {
+            e8_manifest[nm] = e;
+        }
+        std::string p0 = e8_dir + "/plane0.yhbp";
+        HANDLE hf = CreateFileA(p0.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf == INVALID_HANDLE_VALUE) { fprintf(stderr, "[YogoEngine] Cannot open %s\n", p0.c_str()); return false; }
+        LARGE_INTEGER fsz{};
+        GetFileSizeEx(hf, &fsz);
+        mmap_e8_size = (size_t)fsz.QuadPart;
+        HANDLE hmap = CreateFileMappingA(hf, NULL, PAGE_READONLY, 0, 0, NULL);
+        mmap_e8 = (const uint8_t*)MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0);
+        CloseHandle(hmap);
+        CloseHandle(hf);
+        printf("[YogoEngine] Mapped YogoLattice E8-16bit: %zu MoE tensors | %.2f GiB\n",
+               e8_manifest.size(), mmap_e8_size / (1024.0 * 1024.0 * 1024.0));
+        return mmap_e8 != nullptr;
+    }
+
+    bool read_tensor_host(const std::string& name, std::vector<uint8_t>& out) const {
+        auto it = tensors.find(name);
+        if (it == tensors.end()) return false;
+        const auto& ti = it->second;
+        out.resize(ti.nbytes);
+        FILE* f = fopen(ti.shard_path.c_str(), "rb");
+        if (!f) return false;
+        _fseeki64(f, (long long)ti.abs_offset, SEEK_SET);
+        size_t rd = fread(out.data(), 1, ti.nbytes, f);
+        fclose(f);
+        return rd == ti.nbytes;
+    }
+};
+
+} // namespace yogo

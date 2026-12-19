@@ -1,0 +1,10 @@
+build/
+*.exe
+*.lib
+*.exp
+*.obj
+*.pdb
+*.gguf
+*.yhbp
+__pycache__/
+*.pyc
