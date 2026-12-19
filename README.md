@@ -18,7 +18,7 @@ Today, running frontier open-weight AI models (like 95B+ parameter Mixture-of-Ex
 
 **Yogo Labs solves this with two complementary pieces:**
 1. **`YogoLattice` (the `.yogo` compression format):** Pure post-training weight compression (no retraining or fine-tuning) that shrinks Mixture-of-Experts weights **~2.1× smaller than 4-bit (`2.06 bits/weight`)** by keeping sensitive dense layers at high precision (`Q8_0`) and packing MoE experts **8 weights at a time** into the mathematically optimal 8-dimensional $E_8$ lattice. The model fits in consumer memory **without losing its reasoning, coding, or tool-calling ability**.
-2. **`YogoEngine` (the standalone CUDA runtime):** A lightweight, pure-CUDA C++ engine (zero `llama.cpp` runtime dependency) built specifically to decode `.yogo` models directly inside GPU registers at full hardware speed. On a modest dual-GPU desktop (`RTX 3080 Ti 12 GB + RTX 3060 12 GB`), it delivers **`39.1 tok/s` generation**, **`90.6 tok/s` prompt reading**, a **`128K` context window**, and a drop-in OpenAI-compatible API with tool calling and a built-in Web Chat UI.
+2. **`YogoEngine` (the standalone CUDA runtime):** A lightweight, pure-CUDA C++ engine written from scratch with no third-party inference dependencies, built specifically to decode `.yogo` models directly inside GPU registers at full hardware speed. On a modest dual-GPU desktop (`RTX 3080 Ti 12 GB + RTX 3060 12 GB`), it delivers **`39.1 tok/s` generation**, **`90.6 tok/s` prompt reading**, a **`128K` context window**, and a drop-in OpenAI-compatible API with tool calling and a built-in Web Chat UI.
 
 ![YogoLattice and YogoEngine Throughput Benchmarks](paper/fig1_yogolattice_speed.png)
 
