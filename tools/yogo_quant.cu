@@ -200,7 +200,7 @@ __global__ void e8_encode_pack_kernel(
     const float* __restrict__ W_rot,   // [n_groups, 256]
     uint16_t*    __restrict__ out_q16, // [n_groups, 32]
     half*        __restrict__ out_s,   // [n_groups]
-    float*       __restrict__ out_stats, // [3] = {sum_dot, sum_ref2, sum_hat2} or nullptr
+    double*    __restrict__ out_stats, // [3] = {sum_dot, sum_ref2, sum_hat2} or nullptr
     int n_groups,
     float radius
 ) {
@@ -285,17 +285,21 @@ __global__ void e8_encode_pack_kernel(
     if (lane == 0) out_s[grp] = sc_h;
 
     if (out_stats != nullptr) {
-        float sd = 0.0f, sr = 0.0f, sh = 0.0f;
+        double sd = 0.0, sr = 0.0, sh = 0.0;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            float wh = qf[j] * sc;
-            sd += r[j] * wh;
-            sr += r[j] * r[j];
+            double rv = (double)r[j];
+            double wh = (double)(qf[j] * sc);
+            sd += rv * wh;
+            sr += rv * rv;
             sh += wh * wh;
         }
-        sd = warp_sum32(sd);
-        sr = warp_sum32(sr);
-        sh = warp_sum32(sh);
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            sd += __shfl_xor_sync(0xffffffff, sd, o);
+            sr += __shfl_xor_sync(0xffffffff, sr, o);
+            sh += __shfl_xor_sync(0xffffffff, sh, o);
+        }
         if (lane == 0) {
             atomicAdd(&out_stats[0], sd);
             atomicAdd(&out_stats[1], sr);
@@ -532,11 +536,11 @@ int main(int argc, char** argv) {
     float*    d_w     = nullptr;
     uint16_t* d_q16   = nullptr;
     half*     d_s     = nullptr;
-    float*    d_stats = nullptr;
+    double*   d_stats = nullptr;
     CUDA_CHECK(cudaMalloc(&d_w,     max_chunk_elems * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_q16,   (max_chunk_elems / 8) * sizeof(uint16_t)));
     CUDA_CHECK(cudaMalloc(&d_s,     (max_chunk_elems / 256) * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_stats, 3 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_stats, 3 * sizeof(double)));
 
     std::vector<uint8_t> h_raw;
     std::vector<float>   h_f32(max_chunk_elems);
@@ -579,7 +583,7 @@ int main(int argc, char** argv) {
         if (!fin) { fprintf(stderr, "[yogo-quant] Cannot open shard %s\n", t.shard_path.c_str()); return 1; }
         _fseeki64(fin, (long long)t.abs_offset, SEEK_SET);
 
-        if (check_cos) CUDA_CHECK(cudaMemset(d_stats, 0, 3 * sizeof(float)));
+        if (check_cos) CUDA_CHECK(cudaMemset(d_stats, 0, 3 * sizeof(double)));
 
         for (uint32_t e0 = 0; e0 < ne; e0 += batch_e) {
             uint32_t cnt = std::min(batch_e, ne - e0);
@@ -617,9 +621,9 @@ int main(int argc, char** argv) {
 
         float cos_val = 0.0f;
         if (check_cos) {
-            float st[3] = {};
+            double st[3] = {};
             CUDA_CHECK(cudaMemcpy(st, d_stats, sizeof(st), cudaMemcpyDeviceToHost));
-            cos_val = st[0] / (sqrtf(st[1]) * sqrtf(st[2]) + 1e-12f);
+            cos_val = (float)(st[0] / (sqrt(st[1]) * sqrt(st[2]) + 1e-18));
             sum_cos += cos_val;
             cos_cnt++;
         }
