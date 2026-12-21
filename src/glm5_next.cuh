@@ -1166,7 +1166,8 @@ struct Glm5NextEngine {
 
         // 7. Auto-size Vault (GPU 1), Dynamic Cache (GPU 0), Pinned RAM Pool, and NVMe workers
         bool need_spec = (opt.tsd_k > 0 || opt.mtp_k > 0);
-        stage_cap = need_spec ? STAGE_SLOTS : 8;
+        bool zero_nvme_expected = (opt.cpu_ram && !opt.cold_e12_path.empty());
+        stage_cap = (need_spec && !zero_nvme_expected) ? STAGE_SLOTS : 8;
         if (opt.cpu_ram || mtp_loaded) e8_cpu.init();
         size_t free_fast = 0, tot_fast = 0;
         cudaSetDevice(dev_fast);
@@ -3163,6 +3164,9 @@ struct Glm5NextEngine {
 
             int stage_cur = 0, dropped_cold = 0;
             int n_uniq_ram_cpu = 0, n_ram_pairs = 0, total_vault_hits = 0;
+            int n1_12_b[8] = {0};
+            const uint8_t* v12_ptrs_b[8][8];
+            float v12_w_b[8][8];
             for (int b = 0; b < B; ++b) { n1_b[b] = 0; n_ram_b[b] = 0; }
 
             for (int b = 0; b < B; ++b) {
@@ -3180,6 +3184,12 @@ struct Glm5NextEngine {
                         h_vault_ptrs_batch[b * K_used + n1_b[b]] = d_vault_pool + (size_t)cache.vault_slot[idx] * SLOT_BYTES;
                         h_vault_w_batch[b * K_used + n1_b[b]]    = ew_b[k];
                         n1_b[b]++;
+                        total_vault_hits++;
+                        if (!seen[eid]) { seen[eid] = 1; stats.hits_vault++; }
+                    } else if (vault_e12_cap > 0 && vault_e12_slot[idx] >= 0 && dev_vault >= 0) {
+                        v12_ptrs_b[b][n1_12_b[b]] = d_vault_e12_pool + (size_t)vault_e12_slot[idx] * E12SlotLayout::SLOT_BYTES;
+                        v12_w_b[b][n1_12_b[b]]    = ew_b[k];
+                        n1_12_b[b]++;
                         total_vault_hits++;
                         if (!seen[eid]) { seen[eid] = 1; stats.hits_vault++; }
                     } else if (cache.dyn_slot[idx] >= 0) {
@@ -3240,25 +3250,49 @@ struct Glm5NextEngine {
                 if (warn_cnt++ < 10) fprintf(stderr, "\n[TSD WARN] L%d dropped %d cold experts (stage_cur=%d >= stage_cap=%d)!\n", il, dropped_cold, stage_cur, stage_cap);
             }
 
-            // 1) Launch ALL B tokens' Tier-1 Vault work on GPU 1 in ONE single stream burst (1 sync per layer!)
+            // 1) Launch ALL B tokens' Tier-1 Vault work (hybrid E8-16b + E8-12b) on GPU 1 in ONE single stream burst!
             if (total_vault_hits > 0 && dev_vault >= 0) {
                 cudaSetDevice(dev_vault);
                 YOGO_CUDA_CHECK(cudaMemcpyAsync(dv_xn_batch, h_xn_batch, (size_t)B * D * 4, cudaMemcpyHostToDevice, st_vault));
                 YOGO_CUDA_CHECK(cudaMemsetAsync(dv_y_batch, 0, (size_t)B * D * 4, st_vault));
+                int smem_g12 = (D / 4) * 4 + 384;
+                int smem_d12 = (F_exp / 4) * 4 + 384;
+                float e12_sc = e8_cpu.e12_scale_mul;
                 for (int b = 0; b < B; ++b) {
-                    int n1 = n1_b[b];
-                    if (n1 == 0) continue;
+                    int n1 = n1_b[b], n1_12 = n1_12_b[b], ntot = n1 + n1_12;
+                    if (ntot == 0) continue;
+                    for (int j = 0; j < n1_12; ++j) {
+                        h_vault_ptrs_batch[b * K_used + n1 + j] = v12_ptrs_b[b][j];
+                        h_vault_w_batch[b * K_used + n1 + j]    = v12_w_b[b][j];
+                    }
                     const uint8_t** dp = d_vault_ptrs_batch + (size_t)b * K_used;
                     float*          dw = d_vault_w_batch    + (size_t)b * K_used;
-                    YOGO_CUDA_CHECK(cudaMemcpyAsync(dp, h_vault_ptrs_batch + (size_t)b * K_used, n1 * sizeof(uint8_t*), cudaMemcpyHostToDevice, st_vault));
-                    YOGO_CUDA_CHECK(cudaMemcpyAsync(dw, h_vault_w_batch    + (size_t)b * K_used, n1 * 4, cudaMemcpyHostToDevice, st_vault));
+                    YOGO_CUDA_CHECK(cudaMemcpyAsync(dp, h_vault_ptrs_batch + (size_t)b * K_used, ntot * sizeof(uint8_t*), cudaMemcpyHostToDevice, st_vault));
+                    YOGO_CUDA_CHECK(cudaMemcpyAsync(dw, h_vault_w_batch    + (size_t)b * K_used, ntot * 4, cudaMemcpyHostToDevice, st_vault));
                     e8_fwht_quant_kernel<<<1, 256, (D + 8) * 4, st_vault>>>(dv_xn_batch + (size_t)b * D, dv_xi8, dv_xsc, D);
-                    glm5_e8_gemv_ptrs_kernel<<<dim3((F_exp + 15) / 16, n1), 128, smem_g, st_vault>>>(dv_xi8, dv_xsc, dp, Q_GATE_OFF, S_GATE_OFF, dv_g, F_exp, D, 1);
-                    glm5_e8_gemv_ptrs_kernel<<<dim3((F_exp + 15) / 16, n1), 128, smem_g, st_vault>>>(dv_xi8, dv_xsc, dp, Q_UP_OFF, S_UP_OFF, dv_u, F_exp, D, 1);
-                    glm5_swiglu_clamp_kernel<<<(n1 * F_exp) / 256, 256, 0, st_vault>>>(dv_g, dv_u, dv_g, n1 * F_exp, clamp_exp);
-                    e8_fwht_quant_kernel<<<n1, 256, (F_exp + 8) * 4, st_vault>>>(dv_g, dv_xi8, dv_xsc, F_exp);
-                    glm5_e8_gemv_ptrs_kernel<<<dim3((D + 15) / 16, n1), 128, smem_d, st_vault>>>(dv_xi8, dv_xsc, dp, Q_DOWN_OFF, S_DOWN_OFF, dv_d, D, F_exp, n1);
-                    glm5_moe_weighted_add_kernel<<<D / 256, 256, 0, st_vault>>>(dv_d, dw, dv_y_batch + (size_t)b * D, n1, D, false);
+                    if (n1 > 0) {
+                        glm5_e8_gemv_ptrs_kernel<<<dim3((F_exp + 15) / 16, n1), 128, smem_g, st_vault>>>(dv_xi8, dv_xsc, dp, Q_GATE_OFF, S_GATE_OFF, dv_g, F_exp, D, 1);
+                        glm5_e8_gemv_ptrs_kernel<<<dim3((F_exp + 15) / 16, n1), 128, smem_g, st_vault>>>(dv_xi8, dv_xsc, dp, Q_UP_OFF, S_UP_OFF, dv_u, F_exp, D, 1);
+                    }
+                    if (n1_12 > 0) {
+                        glm5_e12_gemv_ptrs_kernel<<<dim3((F_exp + 15) / 16, n1_12), 128, smem_g12, st_vault>>>(
+                            dv_xi8, dv_xsc, dv_e12_lut, dp + n1,
+                            E12SlotLayout::Q_GATE_OFF, E12SlotLayout::S_GATE_OFF, dv_g + (size_t)n1 * F_exp, F_exp, D, 1, e12_sc);
+                        glm5_e12_gemv_ptrs_kernel<<<dim3((F_exp + 15) / 16, n1_12), 128, smem_g12, st_vault>>>(
+                            dv_xi8, dv_xsc, dv_e12_lut, dp + n1,
+                            E12SlotLayout::Q_UP_OFF, E12SlotLayout::S_UP_OFF, dv_u + (size_t)n1 * F_exp, F_exp, D, 1, e12_sc);
+                    }
+                    glm5_swiglu_clamp_kernel<<<(ntot * F_exp) / 256, 256, 0, st_vault>>>(dv_g, dv_u, dv_g, ntot * F_exp, clamp_exp);
+                    e8_fwht_quant_kernel<<<ntot, 256, (F_exp + 8) * 4, st_vault>>>(dv_g, dv_xi8, dv_xsc, F_exp);
+                    if (n1 > 0) {
+                        glm5_e8_gemv_ptrs_kernel<<<dim3((D + 15) / 16, n1), 128, smem_d, st_vault>>>(dv_xi8, dv_xsc, dp, Q_DOWN_OFF, S_DOWN_OFF, dv_d, D, F_exp, n1);
+                    }
+                    if (n1_12 > 0) {
+                        glm5_e12_gemv_ptrs_kernel<<<dim3((D + 15) / 16, n1_12), 128, smem_d12, st_vault>>>(
+                            dv_xi8 + (size_t)n1 * F_exp, dv_xsc + n1, dv_e12_lut, dp + n1,
+                            E12SlotLayout::Q_DOWN_OFF, E12SlotLayout::S_DOWN_OFF, dv_d + (size_t)n1 * D, D, F_exp, n1_12, e12_sc);
+                    }
+                    glm5_moe_weighted_add_kernel<<<D / 256, 256, 0, st_vault>>>(dv_d, dw, dv_y_batch + (size_t)b * D, ntot, D, false);
                 }
                 YOGO_CUDA_CHECK(cudaMemcpyAsync(h_y_vault_batch, dv_y_batch, (size_t)B * D * 4, cudaMemcpyDeviceToHost, st_vault));
                 YOGO_CUDA_CHECK(cudaEventRecord(ev_vault_done, st_vault));
