@@ -243,7 +243,7 @@ inline const char* YOGO_CHAT_HTML = R"HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>YogoEngine — NemoChonk-Nano-95B (E8-16bit)</title>
+<title>YogoEngine - __YOGO_MODEL_TITLE__</title>
 <style>
   :root{--bg:#0b0f17;--panel:#111827;--border:#1f2937;--text:#e5e7eb;--muted:#9ca3af;--accent:#38bdf8;--accent2:#818cf8;}
   *{box-sizing:border-box;margin:0;padding:0}
@@ -292,10 +292,10 @@ inline const char* YOGO_CHAT_HTML = R"HTML(<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand">YogoEngine <span class="pill">NemoChonk-Nano-95B &middot; E8-16bit</span></div>
+  <div class="brand">YogoEngine <span class="pill">__YOGO_MODEL_BADGE__</span></div>
   <div class="controls">
     <label>Reasoning:
-      <select id="effort"><option value="low" selected>Low (Fast)</option><option value="medium">Medium</option><option value="high">High</option></select>
+      <select id="effort"><option value="none">Off (Instant)</option><option value="low" selected>Low (Fast)</option><option value="medium">Medium</option><option value="high">High</option></select>
     </label>
     <label>Temp: <input id="temp" type="number" step="0.1" min="0" max="1.5" value="0.6" style="width:58px"></label>
     <label>MaxTok: <input id="maxtok" type="number" step="128" min="64" max="4096" value="1024" style="width:72px"></label>
@@ -305,7 +305,7 @@ inline const char* YOGO_CHAT_HTML = R"HTML(<!DOCTYPE html>
 <main id="chat"></main>
 <footer>
   <div class="composer">
-    <textarea id="input" rows="1" placeholder="Ask NemoChonk-Nano-95B anything... (Enter to send, Shift+Enter for newline)"></textarea>
+    <textarea id="input" rows="1" placeholder="Ask __YOGO_MODEL_TITLE__ anything... (Enter to send, Shift+Enter for newline)"></textarea>
     <button class="send" id="sendBtn" onclick="send()">Send</button>
   </div>
 </footer>
@@ -469,7 +469,7 @@ async function send() {
       method: 'POST',
       headers: {'Content-Type':'application/json', 'Authorization':'Bearer __YOGO_API_KEY__'},
       body: JSON.stringify({
-        model: 'nemochonk-nano-95b-e8',
+        model: '__YOGO_MODEL_ID__',
         messages: history,
         reasoning_effort: document.getElementById('effort').value,
         temperature: parseFloat(document.getElementById('temp').value),
@@ -541,10 +541,51 @@ inline bool send_str(SOCKET s, const std::string& str) {
     return send_all(s, str.data(), str.size());
 }
 
+inline size_t utf8_complete_prefix_len(const std::string& s) {
+    size_t n = s.size();
+    if (n == 0) return 0;
+    for (size_t back = 1; back <= 3 && back <= n; ++back) {
+        unsigned char c = (unsigned char)s[n - back];
+        if ((c & 0xC0) == 0x80) continue; // continuation byte
+        size_t need = 1;
+        if ((c & 0x80) == 0x00) need = 1;
+        else if ((c & 0xE0) == 0xC0) need = 2;
+        else if ((c & 0xF0) == 0xE0) need = 3;
+        else if ((c & 0xF8) == 0xF0) need = 4;
+        if (back < need) return n - back;
+        break;
+    }
+    return n;
+}
+
+inline std::string sanitize_utf8(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) { out.push_back((char)c); i++; }
+        else if ((c & 0xE0) == 0xC0 && i + 1 < n && ((unsigned char)s[i+1] & 0xC0) == 0x80) {
+            out.append(s, i, 2); i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < n && ((unsigned char)s[i+1] & 0xC0) == 0x80 && ((unsigned char)s[i+2] & 0xC0) == 0x80) {
+            out.append(s, i, 3); i += 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < n && ((unsigned char)s[i+1] & 0xC0) == 0x80 && ((unsigned char)s[i+2] & 0xC0) == 0x80 && ((unsigned char)s[i+3] & 0xC0) == 0x80) {
+            out.append(s, i, 4); i += 4;
+        } else {
+            out += "\xEF\xBF\xBD"; // U+FFFD replacement char for any stray byte
+            i++;
+        }
+    }
+    return out;
+}
+
 // Callback signature: (req, on_token(piece, is_thinking) -> bool, on_tool_call(tc))
 using GenerateFn = std::function<void(const ChatRequest&, std::function<bool(const std::string&, bool)>, std::function<void(const ToolCall&)>)>;
 
-inline void run_http_server(int port, GenerateFn gen_fn, const std::string& api_key = "", bool bind_all = false, int max_ctx = 65536) {
+inline void run_http_server(int port, GenerateFn gen_fn, const std::string& api_key = "", bool bind_all = false, int max_ctx = 65536,
+                            const std::string& model_id = "nemochonk-nano-95b-e8",
+                            const std::string& model_badge = "NemoChonk-Nano-95B &middot; E8-16bit",
+                            const std::string& model_title = "NemoChonk-Nano-95B") {
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         fprintf(stderr, "[YogoServer] WSAStartup failed\n");
@@ -574,6 +615,8 @@ inline void run_http_server(int port, GenerateFn gen_fn, const std::string& api_
     while (true) {
         SOCKET cli = accept(srv, nullptr, nullptr);
         if (cli == INVALID_SOCKET) continue;
+        DWORD rcv_to = 5000;
+        setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rcv_to, sizeof(rcv_to));
 
         // Read HTTP headers + body
         std::string raw;
@@ -602,6 +645,8 @@ inline void run_http_server(int port, GenerateFn gen_fn, const std::string& api_
             std::istringstream iss(raw);
             iss >> method >> path;
         }
+        auto qpos = path.find('?');
+        if (qpos != std::string::npos) path.resize(qpos);
         std::string hdrs_str = (header_end != std::string::npos) ? raw.substr(0, header_end) : "";
         std::string body = (header_end != std::string::npos) ? raw.substr(header_end + 4) : "";
 
@@ -617,48 +662,84 @@ inline void run_http_server(int port, GenerateFn gen_fn, const std::string& api_
 
         if (method == "OPTIONS") {
             send_str(cli, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        } else if (method == "GET" && (path == "/" || path == "/index.html")) {
-            std::string html = YOGO_CHAT_HTML;
-            auto kp = html.find("__YOGO_API_KEY__");
-            if (kp != std::string::npos) html.replace(kp, 16, api_key);
-            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "
-                             + std::to_string(html.size()) + "\r\nConnection: close\r\n\r\n" + html;
-            send_str(cli, resp);
+        } else if (method == "GET" && path == "/favicon.ico") {
+            send_str(cli, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        } else if (method == "GET" && (path == "/health" || path == "/healthz")) {
+            std::string ok = "{\"status\":\"ok\"}";
+            send_str(cli, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: "
+                        + std::to_string(ok.size()) + "\r\nConnection: close\r\n\r\n" + ok);
+        } else if (method == "GET" && path == "/props") {
+            std::string pr = "{\"default_generation_settings\":{\"n_ctx\":" + std::to_string(max_ctx)
+                           + ",\"params\":{\"temperature\":0.6,\"top_p\":0.95,\"n_predict\":1024}},\"total_slots\":1,\"model_path\":\""
+                           + json_escape(model_id) + "\",\"modalities\":{\"vision\":false,\"audio\":false}}";
+            send_str(cli, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: "
+                        + std::to_string(pr.size()) + "\r\nConnection: close\r\n\r\n" + pr);
         } else if (path.rfind("/v1/", 0) == 0 && !check_auth()) {
             std::string err = "{\"error\":{\"message\":\"Invalid or missing API key\",\"type\":\"authentication_error\"}}";
             std::string resp = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: "
                              + std::to_string(err.size()) + "\r\nConnection: close\r\n\r\n" + err;
             send_str(cli, resp);
         } else if (method == "GET" && (path == "/v1/models" || path == "/models")) {
-            std::string js = "{\"object\":\"list\",\"data\":[{\"id\":\"nemochonk-nano-95b-e8\",\"object\":\"model\",\"owned_by\":\"yogo-labs\",\"max_model_len\":"
+            std::string js = "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(model_id) + "\",\"object\":\"model\",\"owned_by\":\"yogo-labs\",\"max_model_len\":"
                            + std::to_string(max_ctx) + ",\"context_length\":" + std::to_string(max_ctx) + "}]}";
             std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: "
                              + std::to_string(js.size()) + "\r\nConnection: close\r\n\r\n" + js;
+            send_str(cli, resp);
+        } else if (method == "GET" && path.rfind("/v1/", 0) != 0) {
+            std::string html = YOGO_CHAT_HTML;
+            auto rep_all = [&](const std::string& from, const std::string& to) {
+                size_t p = 0;
+                while ((p = html.find(from, p)) != std::string::npos) { html.replace(p, from.size(), to); p += to.size(); }
+            };
+            rep_all("__YOGO_API_KEY__", api_key);
+            rep_all("__YOGO_MODEL_ID__", model_id);
+            rep_all("__YOGO_MODEL_BADGE__", model_badge);
+            rep_all("__YOGO_MODEL_TITLE__", model_title);
+            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store, no-cache, must-revalidate\r\nContent-Length: "
+                             + std::to_string(html.size()) + "\r\nConnection: close\r\n\r\n" + html;
             send_str(cli, resp);
         } else if (method == "POST" && path == "/v1/chat/completions") {
             ChatRequest req = parse_chat_request(body);
             if (req.stream) {
                 send_str(cli, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
                 int tc_idx = 0;
+                std::string pend_utf8;
+                bool pend_think = false;
+                auto emit_sse = [&](const std::string& txt, bool think_flag) -> bool {
+                    if (txt.empty()) return true;
+                    std::string field = think_flag ? "reasoning_content" : "content";
+                    std::string chunk = "data: {\"id\":\"chatcmpl-yogo\",\"object\":\"chat.completion.chunk\",\"model\":\"" + json_escape(model_id) + "\",\"choices\":[{\"index\":0,\"delta\":{\""
+                                      + field + "\":\"" + json_escape(sanitize_utf8(txt)) + "\"},\"finish_reason\":null}]}\n\n";
+                    return send_str(cli, chunk);
+                };
                 gen_fn(req,
                     [&](const std::string& piece, bool is_think) -> bool {
-                        std::string field = is_think ? "reasoning_content" : "content";
-                        std::string chunk = "data: {\"id\":\"chatcmpl-yogo\",\"object\":\"chat.completion.chunk\",\"model\":\"nemochonk-nano-95b-e8\",\"choices\":[{\"index\":0,\"delta\":{\""
-                                          + field + "\":\"" + json_escape(piece) + "\"},\"finish_reason\":null}]}\n\n";
-                        return send_str(cli, chunk);
+                        if (is_think != pend_think && !pend_utf8.empty()) {
+                            if (!emit_sse(pend_utf8, pend_think)) return false;
+                            pend_utf8.clear();
+                        }
+                        pend_think = is_think;
+                        pend_utf8 += piece;
+                        size_t ready = utf8_complete_prefix_len(pend_utf8);
+                        if (ready == 0) return true;
+                        std::string to_send = pend_utf8.substr(0, ready);
+                        pend_utf8.erase(0, ready);
+                        return emit_sse(to_send, pend_think);
                     },
                     [&](const ToolCall& tc) {
+                        if (!pend_utf8.empty()) { emit_sse(pend_utf8, pend_think); pend_utf8.clear(); }
                         std::string id = tc.id.empty() ? ("call_yogo_" + std::to_string(tc_idx)) : tc.id;
                         std::string args = tc.arguments.empty() ? "{}" : tc.arguments;
-                        std::string chunk = "data: {\"id\":\"chatcmpl-yogo\",\"object\":\"chat.completion.chunk\",\"model\":\"nemochonk-nano-95b-e8\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
+                        std::string chunk = "data: {\"id\":\"chatcmpl-yogo\",\"object\":\"chat.completion.chunk\",\"model\":\"" + json_escape(model_id) + "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
                                           + std::to_string(tc_idx) + ",\"id\":\"" + json_escape(id) + "\",\"type\":\"function\",\"function\":{\"name\":\""
                                           + json_escape(tc.name) + "\",\"arguments\":\"" + json_escape(args) + "\"}}]},\"finish_reason\":null}]}\n\n";
                         send_str(cli, chunk);
                         tc_idx++;
                     }
                 );
+                if (!pend_utf8.empty()) { emit_sse(pend_utf8, pend_think); pend_utf8.clear(); }
                 std::string fin = (tc_idx > 0) ? "tool_calls" : "stop";
-                send_str(cli, "data: {\"id\":\"chatcmpl-yogo\",\"object\":\"chat.completion.chunk\",\"model\":\"nemochonk-nano-95b-e8\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + fin + "\"}]}\n\n");
+                send_str(cli, "data: {\"id\":\"chatcmpl-yogo\",\"object\":\"chat.completion.chunk\",\"model\":\"" + json_escape(model_id) + "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + fin + "\"}]}\n\n");
                 send_str(cli, "data: [DONE]\n\n");
             } else {
                 std::string full_ans, full_think;
@@ -692,9 +773,9 @@ inline void run_http_server(int port, GenerateFn gen_fn, const std::string& api_
                     tc_json += "]";
                 }
                 std::string fin = tool_calls.empty() ? "stop" : "tool_calls";
-                std::string content_val = (full_ans.empty() && !tool_calls.empty()) ? "null" : ("\"" + json_escape(full_ans) + "\"");
-                std::string js = "{\"id\":\"chatcmpl-yogo\",\"object\":\"chat.completion\",\"model\":\"nemochonk-nano-95b-e8\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
-                               + content_val + ",\"reasoning_content\":\"" + json_escape(full_think)
+                std::string content_val = (full_ans.empty() && !tool_calls.empty()) ? "null" : ("\"" + json_escape(sanitize_utf8(full_ans)) + "\"");
+                std::string js = "{\"id\":\"chatcmpl-yogo\",\"object\":\"chat.completion\",\"model\":\"" + json_escape(model_id) + "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
+                               + content_val + ",\"reasoning_content\":\"" + json_escape(sanitize_utf8(full_think))
                                + "\"" + tc_json + "},\"finish_reason\":\"" + fin + "\"}],\"usage\":{\"completion_tokens\":" + std::to_string(n_gen)
                                + "},\"yogo_tok_s\":" + tbuf + "}";
                 std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: "

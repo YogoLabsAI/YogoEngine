@@ -21,6 +21,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "yogo_e8full.cuh"
 
 namespace yogo {
 
@@ -83,8 +84,33 @@ struct Mistral5Config {
     int n_ff_dense[64] = {0};
     int n_ff_exp[64] = {0};
 
+    // GLM-5-Next (GLM-5.3-Flash) fields
+    int n_layer_dense_lead = 0;
+    int n_layer_nextn = 0;
+    int n_expert_shared = 0;
+    int expert_gating_func = 2;
+    int n_lora_q = 0;
+    int n_lora_kv = 0;
+    int d_head_k_mla = 0;
+    int d_head_v_mla = 0;
+    int d_head_kda = 128;
+    float kda_gate_lower_bound = -5.0f;
+    float norm_eps = 1e-5f;
+    int idx_n_head = 32;
+    int idx_head_size = 128;
+    int idx_top_k = 2048;
+    int idx_kpool = 4;
+    int hc_mult = 4;
+    int hc_sinkhorn_iters = 20;
+    float hc_eps = 1e-6f;
+    float swiglu_clamp_exp[64] = {0};
+    float swiglu_clamp_shexp[64] = {0};
+    int idx_full[64] = {0};
+
     int bos_id = 1;
     int eos_id = 2;
+    int eot_id = -1;
+    int eom_id = -1;
 };
 
 struct GGUFModel {
@@ -94,9 +120,11 @@ struct GGUFModel {
     std::unordered_map<std::string, int> token_to_id;
     std::unordered_map<std::string, int> merge_ranks;
 
-    // Memory-mapped YogoLattice E8 plane0.yhbp
+    // Memory-mapped YogoLattice E8 (.yogo v1 YOGOLAT1, .yogo v2 YOGOLAT2, or legacy plane0.yhbp)
     const uint8_t* mmap_e8 = nullptr;
     size_t mmap_e8_size = 0;
+    int yogo_version = 1;
+    const uint8_t* yogo2_codec_ptr = nullptr;
     std::unordered_map<std::string, E8ManifestEntry> e8_manifest;
 
     static size_t calc_nbytes(uint32_t type, int64_t ne0, int64_t ne1, int64_t ne2) {
@@ -106,6 +134,8 @@ struct GGUFModel {
             case GGML_F16:  return n * 2;
             case GGML_BF16: return n * 2;
             case GGML_Q8_0: return (n / 32) * 34;  // 2-byte fp16 scale + 32 int8s
+            case 10:        return (n / 256) * 84; // Q2_K
+            case 11:        return (n / 256) * 110;// Q3_K
             case GGML_Q4_K: return (n / 256) * 144;
             case GGML_Q6_K: return (n / 256) * 210;
             default:        return 0;
@@ -306,29 +336,98 @@ struct GGUFModel {
                     uint32_t v = 0; fread(&v, 4, 1, f); cfg.d_v = (int)v;
                 } else if (si == 0 && ends_with(".attention.layer_norm_rms_epsilon") && vt == 6) {
                     fread(&cfg.rms_eps, 4, 1, f);
+                } else if (si == 0 && ends_with(".attention.layernorm_rms_epsilon") && vt == 6) {
+                    fread(&cfg.rms_eps, 4, 1, f);
+                } else if (si == 0 && ends_with(".attention.layernorm_epsilon") && vt == 6) {
+                    fread(&cfg.norm_eps, 4, 1, f);
                 } else if (si == 0 && ends_with(".rope.freq_base") && vt == 6) {
                     fread(&cfg.rope_freq_base, 4, 1, f);
                 } else if (si == 0 && ends_with(".expert_count") && vt == 4) {
                     uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_expert = (int)v;
                 } else if (si == 0 && ends_with(".expert_used_count") && vt == 4) {
                     uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_expert_used = (int)v;
+                } else if (si == 0 && ends_with(".expert_shared_count") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_expert_shared = (int)v;
+                } else if (si == 0 && ends_with(".leading_dense_block_count") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_layer_dense_lead = (int)v;
+                } else if (si == 0 && ends_with(".nextn_predict_layers") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_layer_nextn = (int)v;
+                } else if (si == 0 && ends_with(".expert_weights_scale") && vt == 6) {
+                    fread(&cfg.expert_weights_scale, 4, 1, f);
+                } else if (si == 0 && ends_with(".expert_weights_norm") && (vt == 7 || vt == 0 || vt == 4)) {
+                    if (vt == 4) { uint32_t v = 0; fread(&v, 4, 1, f); cfg.expert_weights_norm = (v != 0); }
+                    else { uint8_t v = 0; fread(&v, 1, 1, f); cfg.expert_weights_norm = (v != 0); }
+                } else if (si == 0 && ends_with(".expert_gating_func") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.expert_gating_func = (int)v;
+                } else if (si == 0 && ends_with(".attention.q_lora_rank") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_lora_q = (int)v;
+                } else if (si == 0 && ends_with(".attention.kv_lora_rank") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_lora_kv = (int)v;
+                } else if (si == 0 && ends_with(".attention.key_length_mla") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.d_head_k_mla = (int)v;
+                } else if (si == 0 && ends_with(".attention.value_length_mla") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.d_head_v_mla = (int)v;
+                } else if (si == 0 && ends_with(".kda.head_dim") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.d_head_kda = (int)v;
+                } else if (si == 0 && ends_with(".kda.gate_lower_bound") && vt == 6) {
+                    fread(&cfg.kda_gate_lower_bound, 4, 1, f);
+                } else if (si == 0 && ends_with(".ssm.conv_kernel") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.ssm_d_conv = (int)v;
+                } else if (si == 0 && ends_with(".attention.indexer.head_count") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.idx_n_head = (int)v;
+                } else if (si == 0 && ends_with(".attention.indexer.key_length") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.idx_head_size = (int)v;
+                } else if (si == 0 && ends_with(".attention.indexer.top_k") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.idx_top_k = (int)v;
+                } else if (si == 0 && ends_with(".attention.indexer.kpool") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.idx_kpool = (int)v;
+                } else if (si == 0 && ends_with(".hyper_connection.count") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.hc_mult = (int)v;
+                } else if (si == 0 && ends_with(".hyper_connection.sinkhorn_iterations") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.hc_sinkhorn_iters = (int)v;
+                } else if (si == 0 && ends_with(".hyper_connection.epsilon") && vt == 6) {
+                    fread(&cfg.hc_eps, 4, 1, f);
+                } else if (si == 0 && ends_with(".swiglu_clamp_exp") && vt == 9) {
+                    uint32_t et = 0; uint64_t cnt = 0; fread(&et, 4, 1, f); fread(&cnt, 8, 1, f);
+                    for (uint64_t j = 0; j < cnt; ++j) {
+                        float v = 0.0f; fread(&v, 4, 1, f);
+                        if (j < 64) cfg.swiglu_clamp_exp[j] = v;
+                    }
+                } else if (si == 0 && ends_with(".swiglu_clamp_shexp") && vt == 9) {
+                    uint32_t et = 0; uint64_t cnt = 0; fread(&et, 4, 1, f); fread(&cnt, 8, 1, f);
+                    for (uint64_t j = 0; j < cnt; ++j) {
+                        float v = 0.0f; fread(&v, 4, 1, f);
+                        if (j < 64) cfg.swiglu_clamp_shexp[j] = v;
+                    }
                 } else if (si == 0 && ends_with(".expert_feed_forward_length") && vt == 4) {
                     uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_ff_exp_uniform = (int)v;
                 } else if (si == 0 && ends_with(".feed_forward_length") && vt == 4) {
-                    uint32_t v = 0; fread(&v, 4, 1, f); if (cfg.n_ff_exp_uniform == 0) cfg.n_ff_exp_uniform = (int)v;
+                    uint32_t v = 0; fread(&v, 4, 1, f);
+                    if (cfg.n_ff_exp_uniform == 0) cfg.n_ff_exp_uniform = (int)v;
+                    if (cfg.n_ff_dense[0] == 0) cfg.n_ff_dense[0] = (int)v;
                 } else if (si == 0 && k == "tokenizer.ggml.bos_token_id" && vt == 4) {
                     uint32_t v = 0; fread(&v, 4, 1, f); cfg.bos_id = (int)v;
                 } else if (si == 0 && k == "tokenizer.ggml.eos_token_id" && vt == 4) {
                     uint32_t v = 0; fread(&v, 4, 1, f); cfg.eos_id = (int)v;
+                } else if (si == 0 && k == "tokenizer.ggml.eot_token_id" && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.eot_id = (int)v;
+                } else if (si == 0 && k == "tokenizer.ggml.eom_token_id" && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.eom_id = (int)v;
                 } else if (si == 0 && k == "mistral5.expert_weights_scale" && vt == 6) {
                     fread(&cfg.expert_weights_scale, 4, 1, f);
                 } else if (si == 0 && k == "mistral5.activation.relu_sqr_clamp" && vt == 6) {
                     fread(&cfg.relu_sqr_clamp, 4, 1, f);
-                } else if (si == 0 && k == "mistral5.attention.head_count_kv" && vt == 9) {
+                } else if (si == 0 && (k == "mistral5.attention.head_count_kv" || k == "glm5-next.attention.head_count_kv") && vt == 9) {
                     uint32_t et = 0; uint64_t cnt = 0; fread(&et, 4, 1, f); fread(&cnt, 8, 1, f);
                     for (uint64_t j = 0; j < cnt; ++j) {
-                        uint32_t v = 0; fread(&v, 4, 1, f);
+                        int32_t v = 0; fread(&v, 4, 1, f);
                         if (j < 64) cfg.n_head_kv[j] = (int)v;
+                    }
+                } else if (si == 0 && k == "glm5-next.attention.indexer_types" && vt == 9) {
+                    uint32_t et = 0; uint64_t cnt = 0; fread(&et, 4, 1, f); fread(&cnt, 8, 1, f);
+                    for (uint64_t j = 0; j < cnt; ++j) {
+                        int32_t v = 0; fread(&v, 4, 1, f);
+                        if (j < 64) cfg.idx_full[j] = (int)v;
                     }
                 } else if (si == 0 && k == "mistral5.feed_forward_length" && vt == 9) {
                     uint32_t et = 0; uint64_t cnt = 0; fread(&et, 4, 1, f); fread(&cnt, 8, 1, f);
@@ -411,10 +510,39 @@ struct GGUFModel {
             mmap_e8 = (const uint8_t*)MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0);
             CloseHandle(hmap);
             CloseHandle(hf);
-            if (!mmap_e8 || mmap_e8_size < 64 || memcmp(mmap_e8, "YOGOLAT1", 8) != 0) {
+            if (!mmap_e8 || mmap_e8_size < 64) {
                 fprintf(stderr, "[YogoEngine] Invalid .yogo container: %s\n", e8_path.c_str());
                 return false;
             }
+            if (memcmp(mmap_e8, "YOGOLAT2", 8) == 0) {
+                Yogo2Header hdr{};
+                memcpy(&hdr, mmap_e8, sizeof(hdr));
+                yogo_version = 2;
+                yogo2_codec_ptr = mmap_e8 + hdr.codec_offset;
+                const uint8_t* tbl = mmap_e8 + hdr.table_offset;
+                for (uint64_t i = 0; i < hdr.n_tensors; ++i) {
+                    Yogo2Entry ent{};
+                    memcpy(&ent, tbl + i * sizeof(Yogo2Entry), sizeof(ent));
+                    std::string nm(ent.name, strnlen(ent.name, 64));
+                    E8ManifestEntry e{};
+                    e.cols = (int)ent.cols;
+                    e.rows = (int)ent.rows;
+                    e.ne = (int)ent.ne;
+                    e.off0 = (size_t)ent.abs_offset;
+                    e.qbytes = (size_t)ent.total_bytes;
+                    e.sbytes = 0;
+                    e.off1 = 0;
+                    e8_manifest[nm] = e;
+                }
+                printf("[YogoEngine] Mapped YOGOLAT2 (E8_full 46.5 KiB codec): %zu MoE tensors | %.3f GiB | sc=%.2f\n",
+                       e8_manifest.size(), mmap_e8_size / (1024.0 * 1024.0 * 1024.0), hdr.sc);
+                return true;
+            }
+            if (memcmp(mmap_e8, "YOGOLAT1", 8) != 0) {
+                fprintf(stderr, "[YogoEngine] Invalid .yogo container: %s\n", e8_path.c_str());
+                return false;
+            }
+            yogo_version = 1;
             struct YogoHeader {
                 char magic[8];
                 uint32_t version, flags;

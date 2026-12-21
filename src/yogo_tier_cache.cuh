@@ -76,14 +76,16 @@ public:
         });
 
         size_t cursor = 0;
-        for (int s = 0; s < cfg.vault_cap && cursor < total; ++s, ++cursor) {
-            vault_slot[order[cursor]] = s;
-        }
+        // Put the #1..#dyn_cap HOTTEST experts on GPU 0 (fastest VRAM, 0 PCIe sync, fast GPU-0 self-draft!),
+        // and #dyn_cap..#(dyn_cap+vault_cap-1) on GPU 1 static vault!
         dyn_owner.assign(std::max(0, cfg.dyn_cap), {-1, -1});
         for (int s = 0; s < cfg.dyn_cap && cursor < total; ++s, ++cursor) {
             size_t idx = order[cursor];
             dyn_slot[idx] = s;
             dyn_owner[s] = {(int)(idx / cfg.n_experts), (int)(idx % cfg.n_experts)};
+        }
+        for (int s = 0; s < cfg.vault_cap && cursor < total; ++s, ++cursor) {
+            vault_slot[order[cursor]] = s;
         }
         shadow_fifo.clear();
     }

@@ -247,7 +247,11 @@ struct TekkenTokenizer {
     // Decode a single token ID -> exact UTF-8 byte string!
     std::string decode_token(int id) const {
         if (id < 0 || id >= (int)model->vocab.size()) return "";
-        if (id < 45) return ""; // control/special tokens handled explicitly by caller
+        if (model->cfg.arch.find("mistral") != std::string::npos) {
+            if (id < 45) return ""; // Mistral/Tekken control/special tokens handled explicitly by caller
+        } else if (model->cfg.arch == "glm5-next") {
+            if (id >= 154820) return ""; // GLM-5 control/special tokens handled explicitly by caller
+        }
         const std::string& piece = model->vocab[id];
         std::string out;
         out.reserve(piece.size());

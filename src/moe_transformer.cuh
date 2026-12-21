@@ -22,10 +22,12 @@ struct Q8Mat {
 };
 
 struct E8Exps {
-    uint4* d_q = nullptr;
-    half*  d_s = nullptr;
+    uint4*   d_q   = nullptr;
+    half*    d_s   = nullptr;
+    uint8_t* d_raw = nullptr; // YOGOLAT2 blob pointer
     int M = 0, K = 0, E = 0, dev = 0;
     bool in_pcie = false;
+    bool is_v2   = false;
 };
 
 struct TransformerMoELayer {
@@ -62,6 +64,7 @@ struct TransformerMoEEngine {
     Q8Mat  w_lm_head;
 
     std::vector<TransformerMoELayer> layers;
+    std::vector<E8FGpuCodec> e8f_codec; // per-GPU shared YOGOLAT2 46.5 KiB codec tables
 
     // Per-GPU scratch buffers
     struct Scratch {
@@ -160,6 +163,25 @@ struct TransformerMoEEngine {
         }
         const auto& e = it->second;
         out.K = e.cols; out.M = e.rows; out.E = e.ne;
+        if (model.yogo_version == 2) {
+            out.is_v2 = true;
+            const uint8_t* src = model.mmap_e8 + e.off0;
+            cudaSetDevice(dev);
+            size_t free_b = 0, tot_b = 0;
+            cudaMemGetInfo(&free_b, &tot_b);
+            if (free_b > e.qbytes + (256ULL << 20)) {
+                cudaMalloc(&out.d_raw, e.qbytes);
+                cudaMemcpy(out.d_raw, src, e.qbytes, cudaMemcpyHostToDevice);
+                out.in_pcie = false;
+            } else {
+                void* hr = nullptr;
+                cudaHostAlloc(&hr, e.qbytes, cudaHostAllocMapped);
+                memcpy(hr, src, e.qbytes);
+                cudaHostGetDevicePointer(&out.d_raw, hr, 0);
+                out.in_pcie = true;
+            }
+            return out;
+        }
         const uint8_t* src_q = model.mmap_e8 + e.off0;
         const uint8_t* src_s = src_q + e.qbytes;
 
@@ -208,9 +230,22 @@ struct TransformerMoEEngine {
 
         cudaGetDeviceCount(&n_gpus);
         if (n_gpus < 1) { fprintf(stderr, "[YogoEngine-MoE] No CUDA GPU found\n"); return false; }
+        e8f_codec.resize(n_gpus);
         for (int g = 0; g < n_gpus; ++g) {
             cudaSetDevice(g);
             cudaMemcpyToSymbol(c_yogo_e8_u8, YOGO_E8_U8_HOST, sizeof(YOGO_E8_U8_HOST));
+            if (model.yogo_version == 2 && model.yogo2_codec_ptr) {
+                Yogo2CodecBlob cb{};
+                memcpy(&cb, model.yogo2_codec_ptr, sizeof(cb));
+                const uint32_t* h_abs = reinterpret_cast<const uint32_t*>(model.yogo2_codec_ptr + sizeof(cb));
+                e8f_codec[g].n_abs = cb.n_abs;
+                cudaMalloc(&e8f_codec[g].d_dec_lut, sizeof(cb.dec_lut));
+                cudaMalloc(&e8f_codec[g].d_syms,    sizeof(cb.syms));
+                cudaMalloc(&e8f_codec[g].d_abs,     size_t(cb.n_abs) * sizeof(uint32_t));
+                cudaMemcpy(e8f_codec[g].d_dec_lut, cb.dec_lut, sizeof(cb.dec_lut), cudaMemcpyHostToDevice);
+                cudaMemcpy(e8f_codec[g].d_syms,    cb.syms,    sizeof(cb.syms),    cudaMemcpyHostToDevice);
+                cudaMemcpy(e8f_codec[g].d_abs,     h_abs,      size_t(cb.n_abs) * sizeof(uint32_t), cudaMemcpyHostToDevice);
+            }
         }
 
         printf("[YogoEngine-MoE] Arch=%s | L=%d D=%d V=%d H=%d/%d Dh=%d E=%d(top-%d) F_exp=%d | GPUs=%d | Ctx=%d\n",
@@ -350,19 +385,39 @@ struct TransformerMoEEngine {
             router_topk_softmax_kernel<<<1, 256, 0, s.stream>>>(s.d_rlogits, s.d_eids, s.d_ew, E, K_used, norm_topk);
 
             e8_fwht_quant_kernel<<<1, 256, (D + 8) * sizeof(float), s.stream>>>(s.d_xn, s.d_e8_xi8, s.d_e8_xsc, D);
-            size_t smem_d = (D / 4) * sizeof(int32_t) + 512 * sizeof(uint64_t);
-            dim3 g_up((F_exp + 15) / 16, K_used);
-            e8_gemv_shared_kernel<<<g_up, 128, smem_d, s.stream>>>(
-                s.d_e8_xi8, s.d_e8_xsc, ly.gate_exps.d_q, ly.gate_exps.d_s, s.d_eids, s.d_gate_out, F_exp, D, 1);
-            e8_gemv_shared_kernel<<<g_up, 128, smem_d, s.stream>>>(
-                s.d_e8_xi8, s.d_e8_xsc, ly.up_exps.d_q, ly.up_exps.d_s, s.d_eids, s.d_up_out, F_exp, D, 1);
+            if (ly.gate_exps.is_v2) {
+                const auto& co = e8f_codec[cur_dev];
+                size_t sm2_d = (D / 4) * 4 + E8F_LUT_SIZE * 2 + E8F_MAX_SYMS * sizeof(E8FSymInfo);
+                dim3 g2_up((F_exp + 255) / 256, K_used);
+                e8full_gemv_kernel<<<g2_up, 256, sm2_d, s.stream>>>(
+                    s.d_e8_xi8, s.d_e8_xsc, ly.gate_exps.d_raw, s.d_eids, s.d_gate_out,
+                    co.d_dec_lut, co.d_syms, co.d_abs, E, F_exp, D, 1);
+                e8full_gemv_kernel<<<g2_up, 256, sm2_d, s.stream>>>(
+                    s.d_e8_xi8, s.d_e8_xsc, ly.up_exps.d_raw, s.d_eids, s.d_up_out,
+                    co.d_dec_lut, co.d_syms, co.d_abs, E, F_exp, D, 1);
 
-            e8_swiglu_fwht_quant_kernel<<<K_used, 256, (F_exp + 8) * sizeof(float), s.stream>>>(
-                s.d_gate_out, s.d_up_out, s.d_e8_xi8, s.d_e8_xsc, F_exp);
-            size_t smem_f = (F_exp / 4) * sizeof(int32_t) + 512 * sizeof(uint64_t);
-            dim3 g_dn((D + 15) / 16, K_used);
-            e8_gemv_shared_kernel<<<g_dn, 128, smem_f, s.stream>>>(
-                s.d_e8_xi8, s.d_e8_xsc, ly.down_exps.d_q, ly.down_exps.d_s, s.d_eids, s.d_down_out, D, F_exp, K_used);
+                e8_swiglu_fwht_quant_kernel<<<K_used, 256, (F_exp + 8) * sizeof(float), s.stream>>>(
+                    s.d_gate_out, s.d_up_out, s.d_e8_xi8, s.d_e8_xsc, F_exp);
+                size_t sm2_f = (F_exp / 4) * 4 + E8F_LUT_SIZE * 2 + E8F_MAX_SYMS * sizeof(E8FSymInfo);
+                dim3 g2_dn((D + 255) / 256, K_used);
+                e8full_gemv_kernel<<<g2_dn, 256, sm2_f, s.stream>>>(
+                    s.d_e8_xi8, s.d_e8_xsc, ly.down_exps.d_raw, s.d_eids, s.d_down_out,
+                    co.d_dec_lut, co.d_syms, co.d_abs, E, D, F_exp, K_used);
+            } else {
+                size_t smem_d = (D / 4) * sizeof(int32_t) + 512 * sizeof(uint64_t);
+                dim3 g_up((F_exp + 15) / 16, K_used);
+                e8_gemv_shared_kernel<<<g_up, 128, smem_d, s.stream>>>(
+                    s.d_e8_xi8, s.d_e8_xsc, ly.gate_exps.d_q, ly.gate_exps.d_s, s.d_eids, s.d_gate_out, F_exp, D, 1);
+                e8_gemv_shared_kernel<<<g_up, 128, smem_d, s.stream>>>(
+                    s.d_e8_xi8, s.d_e8_xsc, ly.up_exps.d_q, ly.up_exps.d_s, s.d_eids, s.d_up_out, F_exp, D, 1);
+
+                e8_swiglu_fwht_quant_kernel<<<K_used, 256, (F_exp + 8) * sizeof(float), s.stream>>>(
+                    s.d_gate_out, s.d_up_out, s.d_e8_xi8, s.d_e8_xsc, F_exp);
+                size_t smem_f = (F_exp / 4) * sizeof(int32_t) + 512 * sizeof(uint64_t);
+                dim3 g_dn((D + 15) / 16, K_used);
+                e8_gemv_shared_kernel<<<g_dn, 128, smem_f, s.stream>>>(
+                    s.d_e8_xi8, s.d_e8_xsc, ly.down_exps.d_q, ly.down_exps.d_s, s.d_eids, s.d_down_out, D, F_exp, K_used);
+            }
 
             e8_weighted_reduce_add_kernel<<<(D + 255) / 256, 256, 0, s.stream>>>(
                 s.d_down_out, s.d_ew, s.d_x, K_used, D);

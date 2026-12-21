@@ -6,5 +6,7 @@ build/
 *.pdb
 *.gguf
 *.yhbp
+*.yogo
+*.e12
 __pycache__/
 *.pyc

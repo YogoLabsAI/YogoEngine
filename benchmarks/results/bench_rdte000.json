@@ -1,0 +1,178 @@
+{
+  "tag": "Lossless-Sieve-rdte0.00",
+  "total_ok": 12,
+  "total_n": 16,
+  "math_ok": 4,
+  "code_ok": 6,
+  "qa_ok": 2,
+  "avg_tok_s": 9.838515936928124,
+  "avg_ttft_s": 7.552322018749692,
+  "results": [
+    {
+      "task": "M1_bat_ball",
+      "cat": "math",
+      "pass": true,
+      "content": "The ball costs **$0.05** (5 cents), and the bat costs $1.05, making the total $1.10 with the bat being $1.00 more than the ball.\n\nThe final number is **0.05**.",
+      "think": "Classic: ball = 5 cents, bat = $1.05.",
+      "ntok": 67,
+      "ttft_s": 10.762184699999125,
+      "tok_s": 11.795869762469325
+    },
+    {
+      "task": "M2_arith",
+      "cat": "math",
+      "pass": true,
+      "content": "<calculation\n<step1: 37 * 24 = 888>\n<step2: 888 + 15 = 903>\n</calculation>903",
+      "think": "The user wants me to compute 37 * 24 + 15 step by step, ending with the final integer.\n\nLet me do this carefully:\n- 37 \u00d7 24 = 888 (since 37 \u00d7 24 = 37 \u00d7 (20 + 4) = 740 + 148 = 888)\n- 888 + 15 = 903\n\nSo the answer is 903.",
+      "ntok": 123,
+      "ttft_s": 4.064456399999472,
+      "tok_s": 10.909954803338334
+    },
+    {
+      "task": "M3_gsm_eggs",
+      "cat": "math",
+      "pass": false,
+      "content": "Janet's ducks lay 16 eggs per day. She uses 3 for breakfast and 4 for baking muffins, leaving 16 \u2212 3 \u2212 4 = 7 eggs to sell. At $2 per egg, she earns 7 \u00d7 2 = **$14** every day at the farmers' market.\n\nThe final number is 14.",
+      "think": "16 - 3 - 4 = 7 eggs sold, at $2 each = $14.",
+      "ntok": 95,
+      "ttft_s": 10.658529899999849,
+      "tok_s": 11.62714345624701
+    },
+    {
+      "task": "M4_gsm_robe",
+      "cat": "math",
+      "pass": true,
+      "content": "A robe takes 2 bolts of blue fiber and half that much white fiber, which is 1 bolt. Adding them together: 2 + 1 = **3** bolts in total.",
+      "think": "2 + 1 = 3.",
+      "ntok": 47,
+      "ttft_s": 4.377229499999885,
+      "tok_s": 12.617440857624656
+    },
+    {
+      "task": "M5_gsm_sprint",
+      "cat": "math",
+      "pass": true,
+      "content": "James runs 3 sprints, 3 times a week = 3 \u00d7 3 = 9 sprints per week.\n\nEach sprint is 60 meters, so total = 9 \u00d7 60 = **540** meters per week.",
+      "think": "3 sprints \u00d7 3 times = 9 sprints per week, each 60 meters \u2192 9 \u00d7 60 = 540 meters.",
+      "ntok": 81,
+      "ttft_s": 4.948538200000257,
+      "tok_s": 12.197773984555386
+    },
+    {
+      "task": "M6_gsm_download",
+      "cat": "math",
+      "pass": false,
+      "content": "First 40% of 200 GB = 80 GB, taking 80/2 = 40 minutes. Restart: 20 minutes. Remaining 120 GB at 2 GB/min = 60 minutes. Total = 40 + 20 + 60 = 120 minutes.\n\nFinal answer: 120",
+      "think": "40% of 200 GB = 80 GB, at 2 GB/min = 40 minutes. Restart takes 20 min. Then download remaining 120 GB at 2 GB/min = 60 minutes. Total = 40 + 20 + 60 = 120 minutes.",
+      "ntok": 121,
+      "ttft_s": 8.518000199999733,
+      "tok_s": 11.414971251772899
+    },
+    {
+      "task": "C1_binary_search",
+      "cat": "code",
+      "pass": true,
+      "err": "",
+      "content": "```python\ndef binary_search(nums, target):\n    lo, hi = 0, len(nums) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if nums[mid] == target:\n            return mid\n        elif nums[mid] < target:\n            lo = mid + 1\n        else:\n            hi = mid - 1\n    return -1\n```",
+      "think": "",
+      "ntok": 88,
+      "ttft_s": 7.928887599999143,
+      "tok_s": 8.02284483185416
+    },
+    {
+      "task": "C2_valid_parens",
+      "cat": "code",
+      "pass": true,
+      "err": "",
+      "content": "```python\ndef is_valid_parens(s):\n    pairs = {'(': ')', '[': ']', '{': '}'}\n    stack = []\n    for ch in s:\n        if ch in pairs:\n            stack.append(ch)\n        elif ch in pairs.values():\n            if not stack or pairs[stack.pop()] != ch:\n                return False\n        else:\n            continue\n    return not stack\n```",
+      "think": "",
+      "ntok": 84,
+      "ttft_s": 9.880047700000432,
+      "tok_s": 7.875821546635639
+    },
+    {
+      "task": "C3_merge_intervals",
+      "cat": "code",
+      "pass": true,
+      "err": "",
+      "content": "```python\ndef merge_intervals(intervals):\n    intervals = sorted([(s, e) for s, e in intervals], key=lambda x: x[0])\n    merged = []\n    for start, end in intervals:\n        if merged and merged[-1][1] >= start:\n            merged[-1][1] = max(merged[-1][1], end)\n        else:\n            merged.append([start, end])\n    return merged\n```",
+      "think": "",
+      "ntok": 92,
+      "ttft_s": 9.316409900000508,
+      "tok_s": 8.368380322364592
+    },
+    {
+      "task": "C4_two_sum",
+      "cat": "code",
+      "pass": true,
+      "err": "",
+      "content": "```python\ndef two_sum(nums, target):\n    seen = {}\n    for i, v in enumerate(nums):\n        if target - v in seen:\n            return [seen[target - v], i]\n        seen[v] = i\n    return []\n```",
+      "think": "",
+      "ntok": 52,
+      "ttft_s": 11.160272299999633,
+      "tok_s": 7.374706153414707
+    },
+    {
+      "task": "C5_is_palindrome",
+      "cat": "code",
+      "pass": true,
+      "err": "",
+      "content": "```python\ndef is_alnum_palindrome(s):\n    t = ''.join(c.lower() for c in s if c.isalnum())\n    return t == t[::-1]\n```",
+      "think": "",
+      "ntok": 37,
+      "ttft_s": 9.604072799998903,
+      "tok_s": 10.61214494594776
+    },
+    {
+      "task": "C6_lru_cache_or_fib",
+      "cat": "code",
+      "pass": true,
+      "err": "",
+      "content": "```python\ndef longest_unique_substring(s):\n    seen = {}\n    start = 0\n    best = 0\n    for i, ch in enumerate(s):\n        if ch in seen and seen[ch] >= start:\n            start = seen[ch] + 1\n        seen[ch] = i\n        best = max(best, i - start + 1)\n    return best\n```",
+      "think": "",
+      "ntok": 82,
+      "ttft_s": 4.205217699998684,
+      "tok_s": 8.211888186288789
+    },
+    {
+      "task": "Q1_uaf",
+      "cat": "qa",
+      "pass": false,
+      "content": "# Use-After-Free Vulnerability in C\n\n## What It Is\n\nA **use-after-free (UAF)** vulnerability occurs when a program accesses memory after it has been deallocated via `free()`, while the pointer still references that now-invalid memory block.\n\n```c\nchar *p = malloc(16);\nstrcpy(p, \"hello\");\nfree(p);              // Memory deallocated\nprintf(\"%s\", p);      // UAF: reading freed memory!\n```\n\n## Why It's Dangerous\n\nAfter `free()` returns the block to the allocator:\n\n1. **The pointer value is unchanged** \u2014 it still points to the same (now invalid) address.\n2. The memory may be **reallocated** to another allocation, potentially reused by other code.\n3. In some allocators (especially fast bins/taint caches like glibc's `fastbin` or heap-based allocators), freed chunks may be reused quickly, so a UAF read/write can **corrupt or leak data from the new owner** of that memory.\n\nConsequences include:\n- **Reading stale/freed data** \u2192 information leaks (e.g., reading passwords or keys from a reused buffer).\n- **Writing to freed memory** \u2192 heap corruption, crashes, or exploitable memory layout manipulation.\n- In exploitation scenarios (CTF-style \"heap\" challenges), UAF enables attackers to manipulate freed chunks' metadata to achieve arbitrary writes or further corruption.\n\n## How Setting the Pointer to NULL Helps\n\nSetting the pointer to `NULL` (or `0`, equivalently `(uintptr_t)0`) after freeing:\n\n```c\nfree(p);\np = NULL;             // Pointer is now NULL\n```\n\nBenefits:\n\n1. **Prevents accidental dereference of freed memory** \u2014 any later use of `p` will first be checked against NULL (`if (p != NULL)`), and dereferencing NULL is typically a crash (segfault SIGX/SIGSEGV), which is far easier to diagnose than silent heap corruption.\n2. **Forces code paths to check validity** \u2014 subsequent",
+      "think": "",
+      "ntok": 420,
+      "ttft_s": 6.849405099999785,
+      "tok_s": 9.01573294341152
+    },
+    {
+      "task": "Q2_syn_cookie",
+      "cat": "qa",
+      "pass": false,
+      "content": "# TCP 3-Way Handshake and SYN Cookies\n\n## The TCP 3-Way Handshake\n\nTCP connections are established through a three-step exchange of control segments (segment types identified by the **TCP flags** in the header):\n\n1. **Connection Request (SYN)** \u2014 Client sends a special segment with:\n   - `SYN bit` set to 1, ACK and other control bits zeroed\n   - `ACK bit` set to 0\n   - The client's initial sequence number (**ISN**, chosen randomly by the transport layer) carried in the sequence number field\n   - No acknowledgment number is needed \u2014 this is the first segment initiating the connection\n\n2. **Server's Reply (SYNACK)** \u2014 Server confirms the connection request with:\n   - `SYN bit` set to 1 and `ACK bit` set to 1\n   - The server's own ISN in the sequence number field\n   - Acknowledgment number field = client's ISN **+ 1** (indicating \"I received your segment starting at, e.g., x=2400, so I'll acknowledge up to and including 2400 but no data bit; expect a retransmission of 2401 onward\")\n   - The server's ISN is delivered to the client via the sequence number field\n\n3. **ACK from Client** \u2014 Client confirms the server's reply:\n   - `SYN bit` reset to 0, `ACK bit` set to 1\n   - Acknowledgment number = server's ISN **+ 1** (\"I received your segment starting at, e.g., y=7650, so I'll acknowledge up to and including 7650 but no data bit; expect a retransmission of 7651 onward\")\n   - The client's ISN is implicitly known by the server (from step 1), so no sequence number field is needed \u2014 the segment carries no data, and the sequence number field is zeroed\n   - Once this ACK arrives",
+      "think": "",
+      "ntok": 420,
+      "ttft_s": 6.32496429999992,
+      "tok_s": 8.498853926512687
+    },
+    {
+      "task": "Q3_sqli",
+      "cat": "qa",
+      "pass": true,
+      "content": "# Parameterized Queries vs. String Concatenation\n\n## The Core Difference\n\n**String concatenation** builds SQL by inserting user input directly into the query text, letting the database interpret it as both SQL code and data.\n\n**Parameterized queries** send the SQL text ahead of time with placeholders, then send the data separately \u2014 so the database always treats input purely as *data*, never as executable SQL structure.\n\n## Why Concatenation Is Vulnerable\n\nWith concatenation, the application constructs SQL like:\n\n```sql\nSELECT * FROM users WHERE username = 'admin' AND password = '...';\n```\n\nThe database parser must re-parse the full statement each time, and any input that changes the *structure* of the query gets interpreted as SQL. A malicious input like:\n\n```\nadmin' -- \n```\n\ncauses the quote to close the string literal early, and the attacker's text becomes SQL syntax \u2014 e.g., turning the query into `... WHERE username = 'admin'' -- ...` where the trailing comment swallows the password check, or injecting `'; DROP TABLE users; --` in multi-statement contexts.\n\n## Why Prepared Statements Are Safe\n\nWith a prepared statement:\n\n```sql\nSELECT * FROM users WHERE username = ? AND password = ?\n```\n\n1. The SQL text (with placeholders) is sent to the database and compiled once \u2014 the parser fixes the structure of the query at this point.\n2. User input is sent separately as raw values bound to those placeholders, at execution time.\n\nBecause the query's structure is already fixed and determined by the SQL text itself, the database treats incoming values strictly as data. A malicious input like `admin' --` cannot break out of the literal: it's simply stored/compared as a value whose *content* happens to look like SQL, but it never gets parsed as SQL. Quotes, semicolons, and other special characters are handled by the driver/binder \u2014 no manual escaping is needed.\n\n## Practical Benefits\n\n- **No escaping burden**: The developer doesn't need to remember or correctly implement",
+      "think": "",
+      "ntok": 420,
+      "ttft_s": 6.125969599999735,
+      "tok_s": 8.900904450570893
+    },
+    {
+      "task": "Q4_aslr",
+      "cat": "qa",
+      "pass": true,
+      "content": "ASLR randomizes memory layout (stack, libraries, heap) so addresses are unpredictable, while DEP/NX marks stack memory as non-executable, preventing code execution there. Together they force attackers to either guess randomized addresses or redirect execution to existing code (e.g., via return-to-plt, calls, or \"ret2libc\" using pointers in memory), making reliable exploitation much harder.\n\nASLR randomizes where the stack, libraries, and heap are placed in memory each run, so hard-coded attack vectors like \"jmp *rsp\" become unreliable. DEP/NX marks the stack as non-executable, so injected shellcode can't be executed there. Combined, an attacker must either guess randomized addresses (hard) or redirect execution to existing code \u2014 e.g., via return-to-plt techniques, calls like \"mprotect(main2_1000...)\" to make a region executable, or ret2libc style approaches using pointers in memory \u2014 making reliable exploitation much harder.\n\nASLR randomizes where the stack, libraries, and heap are placed in memory each run, so hard-coded attack vectors like \"jmp *rsp\" become unreliable. DEP/NX marks the stack as non-executable, so injected shellcode can't be executed there. Combined, an attacker must either guess randomized addresses (hard) or redirect execution to existing code \u2014 e.g., via return-to-plt techniques, calls like \"mprotect(main2_1000...)\" to make a region executable, or ret2libc style approaches using pointers in memory \u2014 making reliable exploitation much harder.\n\nASLR randomizes where the stack, libraries, and heap are placed in memory each run, so hard-coded attack vectors like \"jmp *rsp\" become unreliable. DEP/NX marks the stack as non-executable, so injected shellcode can't be executed there. Combined, an attacker must either guess randomized addresses (hard) or redirect execution to existing code \u2014 e.g., via return-to-plt techniques, calls like \"mprotect(main2_1000...)\" to make a region executable,",
+      "think": "",
+      "ntok": 420,
+      "ttft_s": 6.112966400000005,
+      "tok_s": 9.971823567841609
+    }
+  ]
+}

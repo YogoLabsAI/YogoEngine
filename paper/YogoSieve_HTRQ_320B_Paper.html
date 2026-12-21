@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Predictive Prompt Sieving and Heterogeneous E8 Lattice Tiers for Zero-NVMe 320B MoE Inference</title>
+<style>
+  @page {
+    size: letter;
+    margin: 0.65in 0.72in 0.68in 0.72in;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif;
+    color: #0d1016;
+    background: #ffffff;
+    font-size: 9.7pt;
+    line-height: 1.48;
+    margin: 0;
+  }
+  .masthead {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border-bottom: 1.5px solid #0d1016;
+    padding-bottom: 8px;
+    margin-bottom: 16px;
+    font-size: 8.5pt;
+    color: #4b515c;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+  .masthead strong { color: #3552d6; font-weight: 700; }
+  h1.title {
+    font-size: 18.5pt;
+    line-height: 1.18;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    margin: 0 0 8px 0;
+    color: #0d1016;
+  }
+  .meta { font-size: 9.0pt; color: #4b515c; margin-bottom: 14px; }
+  .meta strong { color: #0d1016; }
+  .abstract {
+    background: #f6f7f9;
+    border-left: 3.5px solid #3552d6;
+    padding: 11px 14px;
+    margin: 0 0 14px 0;
+    border-radius: 0 4px 4px 0;
+  }
+  .abstract-label {
+    font-size: 8pt;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    color: #3552d6;
+    margin-bottom: 4px;
+  }
+  .hero-art {
+    width: 100%;
+    max-height: 2.8in;
+    object-fit: cover;
+    border-radius: 6px;
+    display: block;
+    margin: 10px 0 5px 0;
+    border: 1px solid #dfe3ea;
+  }
+  .fig-box { margin: 12px 0 14px 0; page-break-inside: avoid; }
+  .fig-box img { width: 100%; display: block; border: 1px solid #e3e5ea; border-radius: 4px; background: #ffffff; }
+  .caption { font-size: 8.3pt; color: #4b515c; margin-top: 5px; line-height: 1.4; }
+  .caption strong { color: #0d1016; }
+  h2 {
+    font-size: 12pt;
+    font-weight: 700;
+    color: #0d1016;
+    margin: 16px 0 6px 0;
+    padding-bottom: 3px;
+    border-bottom: 1px solid #e3e5ea;
+    page-break-after: avoid;
+  }
+  h3 { font-size: 10pt; font-weight: 700; color: #3552d6; margin: 11px 0 4px 0; page-break-after: avoid; }
+  p { margin: 0 0 8px 0; text-align: left; }
+  ul, ol { margin: 4px 0 9px 18px; padding: 0; }
+  li { margin: 3px 0; }
+  code {
+    font-family: Consolas, "JetBrains Mono", monospace;
+    font-size: 8.5pt;
+    background: #f1f3f8;
+    padding: 1px 4px;
+    border-radius: 3px;
+    color: #0d1016;
+  }
+  .eq {
+    background: #f8f9fc;
+    border: 1px solid #e3e5ea;
+    border-radius: 4px;
+    padding: 7px 12px;
+    margin: 7px 0 9px 0;
+    font-family: Consolas, "JetBrains Mono", monospace;
+    font-size: 8.6pt;
+    color: #0d1016;
+    text-align: center;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 9px 0 11px 0;
+    font-size: 8.2pt;
+    page-break-inside: avoid;
+  }
+  th, td { border: 1px solid #dfe3ea; padding: 5px 6.5px; text-align: left; }
+  th { background: #f3f5fa; color: #0d1016; font-weight: 700; }
+  td.num, th.num { text-align: right; font-family: Consolas, monospace; }
+  tr.hl td { background: #eef1fd; font-weight: 600; }
+  .callout {
+    background: #eef1fd;
+    border: 1px solid #c7d2fe;
+    border-radius: 4px;
+    padding: 8px 11px;
+    margin: 9px 0 11px 0;
+    font-size: 8.9pt;
+  }
+  .callout strong { color: #1e3a8a; }
+  pre {
+    background: #0b0d12;
+    color: #e8eaf0;
+    padding: 9px 11px;
+    border-radius: 5px;
+    font-family: Consolas, "JetBrains Mono", monospace;
+    font-size: 7.9pt;
+    line-height: 1.44;
+    white-space: pre-wrap;
+    word-break: break-word;
+    overflow: visible;
+    margin: 8px 0 10px 0;
+    page-break-inside: avoid;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+    margin: 10px 0 12px 0;
+    page-break-inside: avoid;
+  }
+  .kpi { border: 1px solid #dfe3ea; border-radius: 4px; padding: 8px 10px; background: #f9fafc; }
+  .kpi .val { font-size: 13pt; font-weight: 700; color: #3552d6; font-family: Consolas, monospace; }
+  .kpi .lbl { font-size: 7.6pt; color: #4b515c; margin-top: 2px; }
+</style>
+</head>
+<body>
+
+<div class="masthead">
+  <span><strong>YOGO LABS</strong> &middot; TECHNICAL REPORT YL-2026-03 (REV 2)</span>
+  <span>yogolabs.io &middot; github.com/YogoLabsAI/YogoEngine</span>
+</div>
+
+<h1 class="title">Predictive Prompt Sieving and Heterogeneous E8 Lattice Tiers for Zero-NVMe 320B MoE Inference on Consumer Hardware</h1>
+
+<div class="meta">
+  <strong>Yogo Labs Research</strong> &middot; December 2026 &middot; Open-Source Pure-CUDA / AVX2 Implementation (MIT License)
+</div>
+
+<div class="abstract">
+  <div class="abstract-label">Abstract</div>
+  <p style="margin:0;">
+    Running 300-billion-parameter sparse Mixture-of-Experts (MoE) language models on consumer desktops normally requires heavy NVMe SSD streaming, stalling generation around 2 to 3 tokens/sec. We present four systems and quantization techniques implemented in <strong>YogoEngine</strong> that eliminate steady-state SSD streaming on a dual-GPU consumer workstation (<code>RTX 3080 Ti 12 GiB + RTX 3060 12 GiB + Ryzen 7 5800X + 64 GiB DDR4</code>): (1) a <strong>Zero-Training Predictive Prompt Sieve</strong> that uses layer-normalized prefill router scores (<code>0.55 H + 0.25 P + 0.20 pi</code>) to perform format-constrained 1-to-1 PCIe swaps between GPU VRAM and System RAM in 0.89 to 2.55 seconds; (2) <strong>Heterogeneous Tiered Rotational Quantization (HTRQ)</strong> pairing <code>2.0625 bpw</code> E8-16b hot experts with a <code>1.53125 bpw</code> E8-12b cold tier (32 KiB L1D-sized codebook), fitting all 12,096 experts of 320B <code>GLM-5.3-Flash</code> into <strong>59.19 GiB</strong> of expert memory (<strong>65.87 GiB</strong> including the 6.68 GiB dense trunk, <code>0.00 GiB</code> NVMe during decode); (3) <strong>Clamped Unbiased + 0.86 Runtime Lattice Scaling</strong>, motivated by an <code>OLMoE-1B-7B</code> simulated ablation showing <strong>20.7x</strong> lower 1.53-bpw perplexity versus shrunk L2 scaling; and (4) <strong>Zero-Renorm Router-Dropping Tail Execution (RDTE)</strong> paired with per-layer dense CUDA Graphs and spin-polling. In a controlled placement sweep on 320B <code>GLM-5.3-Flash</code> (fresh static index-order baseline first, zero external prior file), Prompt Sieving lifts zero-drop (<code>rdte=0.00</code>) post-sieve throughput from <strong>6.01 / 6.11</strong> to <strong>11.90 / 15.20 tok/s</strong> (CODE / WT2, 1.98x to 2.49x faster, 6/6 executable Python tests). At the recommended balanced setting (<code>rdte=0.08</code>), Prompt Sieving simultaneously boosts speed <strong>2.23x to 2.46x</strong> (<strong>18.48 / 19.74 tok/s</strong> post-sieve; <strong>14.55 tok/s</strong> mean across an interactive 16-task suite) and improves perplexity on both domains (CODE <code>-0.91</code>, WT2 <code>-0.30</code>), peaking at <strong>21.17 / 22.55 tok/s</strong> at <code>rdte=0.10</code> (<strong>8.98x</strong> over our 2.51 tok/s historical NVMe reference).
+  </p>
+</div>
+
+<div class="kpi-grid">
+  <div class="kpi"><div class="val">11.9 - 15.2</div><div class="lbl">tok/s Zero-Drop (rdte=0.00, 320B)</div></div>
+  <div class="kpi"><div class="val">18.5 - 19.7</div><div class="lbl">tok/s Balanced (rdte=0.08, post-sieve)</div></div>
+  <div class="kpi"><div class="val">0.00 GiB</div><div class="lbl">Steady-State NVMe (65.87 GiB in Mem)</div></div>
+  <div class="kpi"><div class="val">2.2 - 2.5x</div><div class="lbl">Sieve Speedup vs Static + Better PPL</div></div>
+</div>
+
+<div class="fig-box">
+  <img class="hero-art" src="prompt_sieve_hero.jpg" alt="Editorial art rendition of the Predictive Prompt Sieve" />
+  <div class="caption">
+    <strong>Visual concept:</strong> The Predictive Prompt Sieve uses router activity observed during prompt processing to predict which experts will be needed during generation. Frequently requested experts are promoted into GPU memory, while the remaining experts stay available in system RAM for parallel CPU execution.
+  </div>
+</div>
+
+<h2>1. Problem Statement and Overview</h2>
+<p>
+  Modern frontier open-weight models (such as <code>GLM-5.3-Flash 320B</code>, <code>DeepSeek-V3/R1</code>, <code>Qwen3-235B</code>, and <code>OLMoE</code>) are built as sparse Mixture-of-Experts (MoE) networks. In <code>GLM-5.3-Flash</code>, 42 MoE layers each contain 288 small specialist experts (12,096 total experts), and a router activates only the top 8 experts per token.
+</p>
+<p>
+  Even though only a fraction of parameters run per token, all 12,096 experts occupy over 130 GiB in standard 3-bit to 4-bit GGUF formats. On a consumer desktop with 24 GiB VRAM and 64 GiB RAM, roughly half of the model spills onto the NVMe SSD, stalling exact decoding at <strong>2.51 tok/s</strong> (258.7 MB/tok SSD reads in our historical NVMe reference). Even after eliminating SSD reads, only ~20% of experts fit in GPU VRAM: static index-order placement hits just <strong>20.1% to 20.3%</strong> of routed calls on held-out text, capping zero-drop decoding at <strong>6.01 to 6.11 tok/s</strong>. We address both walls simultaneously through two-tier E8 lattice compression and prompt-conditioned PCIe expert placement.
+</p>
+
+<div class="fig-box">
+  <img src="fig1_prompt_sieve_architecture.png" alt="Three-Stage Predictive Prompt Sieve and Parallel GPU/CPU Execution Architecture" />
+  <div class="caption">
+    <strong>Figure 1.</strong> Three-stage runtime architecture in <code>YogoEngine</code> for <code>GLM-5.3-Flash 320B</code> (<code>--dyn-gb 2.60 --vault-gb 10.6 --ram-gb 46</code>). Stage 1 records router statistics during prefill; Stage 2 performs format-constrained 1-to-1 PCIe swaps; Stage 3 executes GPU VRAM hits and non-dropped CPU RAM misses in parallel and sums both branches into the layer MoE output.
+  </div>
+</div>
+
+<h2>2. Zero-Training Predictive Prompt Sieve</h2>
+<p>
+  During prompt prefill (<code>t = 0 .. T_pf - 1</code>), <code>YogoEngine</code> (<code>src/glm5_next.cuh:2326-2349</code>) records two statistics at every MoE layer <code>l</code> across all <code>E = 288</code> experts: the accumulated normalized top-8 routing weight <code>H(l, e)</code> and the full inverse-temperature-scaled soft routing distribution <code>P(l, e)</code> computed over all 288 experts via <code>softmax_e(20 * [sigma(r_{t,l,e}) + b_{l,e}])</code> (<code>beta = 20</code>). Each component is normalized within layer <code>l</code> and combined with an optional layer-normalized static prior <code>pi_hat(l, e)</code> (<code>src/glm5_next.cuh:1841-1859</code>; zero when <code>--prior</code> is omitted):
+</p>
+<div class="eq">
+  S(l, e) = 0.55 * H_hat(l, e) + 0.25 * P_hat(l, e) + 0.20 * pi_hat(l, e)
+</div>
+
+<h3>2.1 Format-Constrained 1-to-1 PCIe Placement</h3>
+<p>
+  Immediately after prefill, <code>apply_prompt_sieve()</code> ranks all 12,096 experts globally to form a target set of size <code>V = 2,445</code> (<code>430</code> GPU 0 E8-16b + <code>1,000</code> GPU 1 E8-16b + <code>1,015</code> GPU 1 E8-12b). In hybrid <code>--vram-e12</code> mode, swaps are <strong>format-constrained</strong> (<code>src/glm5_next.cuh:1861-1934</code>): promoted E8-16b experts exchange 1-to-1 with evicted E8-16b VRAM slots, and promoted E8-12b experts exchange 1-to-1 with evicted E8-12b GPU 1 sub-vault slots (<code>m16 = min(|add16|, |ev16|)</code>, <code>m12 = min(|add12|, |ev12|)</code>). Because swaps reuse existing slot buffers in place, placement requires <strong>no additional persistent expert-weight RAM allocation</strong> (only temporary staging buffers) and <strong>zero steady-state disk I/O</strong>, completing 476 to 1,129 swaps in <strong>0.89 to 2.55 seconds</strong> over PCIe.
+</p>
+
+<h3>2.2 Server-Mode Adaptive Refresh</h3>
+<p>
+  In multi-turn <code>--serve</code> sessions, a short Turn 1 greeting can leave stale experts in VRAM if Turn 2 switches to a technical topic. <code>src/engine.cu:1751-1777</code> monitors GPU hit rates over resettable windows of at least 16 tokens (with a 48-token cooldown during which stats continue accumulating). If an eligible window drops below <code>40%</code> VRAM hits, the server enables router recording for the next 8 tokens (incurring small D2H logit copies during those 8 steps only) and triggers an incremental PCIe re-sieve.
+</p>
+
+<h3>2.3 Cross-Architecture Evaluation (OLMoE-1B-7B vs. GLM-5.3-Flash)</h3>
+<p>
+  To check whether prompt-conditioned placement generalizes beyond <code>GLM-5.3</code>'s Sigmoid router, we evaluated an independent harness (<code>benchmarks/exp35_olmoe_sieve_universal.cu</code>) on <code>OLMoE-1B-7B</code> (Softmax router, <code>E = 64</code>, <code>K = 8</code>) across 8 held-out 512-token Code and WikiText-2 sequences. At 19% VRAM budget, static leave-one-out caching (tokens 64-511) achieved <code>36.5%</code> call hits; Prefill Prompt Sieve (<code>0.55/0.25/0.20</code>, tokens 64-511) reached <strong>44.4%</strong>; and Adaptive Sieve (<code>0.65/0.20/0.15</code>, refreshed after 16 teacher-forced trace tokens and evaluated on tokens 80-511) reached <strong>46.2%</strong>, which is <strong>91.3%</strong> of the <code>50.6%</code> weight-ranked reference (tokens 64-511). On 320B <code>GLM-5.3-Flash</code> traces (<code>E = 288</code>, 19.2% VRAM), static LOO hit <code>42.0%</code> calls while Prefill Sieve reached <strong>59.0% call / 65.6% weight mass</strong> and Adaptive Sieve reached <strong>61.8% call / 68.7% mass</strong>. While two distinct models cannot prove a formal scaling law and the Adaptive suffix window (80-511) is 16 tokens shorter than the 64-511 window, the empirical gains hold across both Softmax and Sigmoid MoE architectures and were substantially larger on the 288-expert model.
+</p>
+
+<div class="fig-box">
+  <img src="fig2_glm5_320b_pareto_sieve.png" alt="Controlled 320B Sweep and Cross-Architecture Prompt Sieve Validation" />
+  <div class="caption">
+    <strong>Figure 2.</strong> (A) Selected configurations from the controlled 7-mode sweep on <code>GLM-5.3-Flash 320B</code> running fresh static index-order No-Sieve controls before any Sieve swap alters VRAM (<code>benchmarks/results/glm5_ppl_sweep_clean.txt</code>; Hard-Only ablation omitted for clarity and reported in Table 5.1). (B) Cross-architecture call hit rate comparison on Softmax <code>OLMoE-1B-7B</code> (E=64) and Sigmoid <code>GLM-5.3-Flash</code> (E=288).
+  </div>
+</div>
+
+<h2>3. Heterogeneous E8 Lattice Tiers (HTRQ) and Scale Correction</h2>
+<p>
+  Uniform <code>E8-16b</code> packing (<code>2.0625 bpw</code>, <code>6.1875 MiB/expert</code>) requires <code>73.1 GiB</code> for 12,096 experts, exceeding our 64 GiB RAM + 24 GiB VRAM desktop once the dense trunk and OS are accounted for. We therefore split experts across two Walsh-Hadamard rotated E8 lattice formats: hot experts use <code>E8-16b</code>, while cold RAM experts and the GPU 1 warm sub-vault use a deterministic 4,096-point 12-bit E8 codebook (<strong>E8-12b</strong>, <code>1.53125 bpw</code>, <code>4.59375 MiB/expert</code>, group size 512). At startup (<code>--dyn-gb 2.60 --vault-gb 10.6 --ram-gb 46</code>), exact measured allocations are:
+</p>
+<ul>
+  <li><strong>GPU 0 (RTX 3080 Ti, 12 GiB):</strong> <code>6.68 GiB</code> dense trunk + <code>430</code> E8-16b experts (<code>2.60 GiB</code>), preserving ~1.2 GiB free headroom so Windows DWM/browser apps do not trigger WDDM VRAM paging.</li>
+  <li><strong>GPU 1 (RTX 3060, 12 GiB):</strong> <code>1,000</code> E8-16b (<code>6.04 GiB</code>) + <code>1,015</code> E8-12b experts (<code>4.55 GiB</code>) = <code>2,015</code> GPU 1 experts (<code>10.59 GiB</code>). Combined dual-GPU VRAM residency: <code>2,445</code> experts (<code>13.19 GiB</code>).</li>
+  <li><strong>System RAM (64 GiB DDR4):</strong> <code>1,737</code> E8-16b (<code>10.50 GiB</code>) + <code>7,914</code> E8-12b experts (<code>35.50 GiB</code>) = <code>9,651</code> RAM experts (<code>46.00 GiB</code>).</li>
+  <li><strong>Total resident model weights:</strong> <strong>59.19 GiB</strong> of experts + <strong>6.68 GiB</strong> dense trunk = <strong>65.87 GiB</strong> (with <code>54.64 GiB</code> of E8-16b/RAM experts preloaded from NVMe in <code>32.1s</code> at <code>1.70 GB/s</code>), leaving <strong>0 experts (0.00 GiB)</strong> on NVMe during steady-state inference.</li>
+</ul>
+<p>
+  The E8-12b codebook occupies exactly <code>4,096 x 8 bytes = 32,768 bytes (32 KiB)</code>, sized to fit cleanly within modern CPU L1D caches during AVX2 cold-expert execution (<code>src/cpu_e8_avx2.hpp</code>).
+</p>
+
+<h3>3.1 SwiGLU Attenuation Heuristic, Simulated OLMoE Ablation, and Production Clamp</h3>
+<p>
+  Standard L2 quantization selects group scale <code>s_ls = &lt;w, c&gt; / ||c||^2</code>, shrinking reconstructed norms by <code>cos(theta)</code> and inner products along <code>w</code> by <code>cos^2(theta)</code>. At <code>1.53 bpw</code> (<code>cos ~ 0.88</code>, <code>cos^2 ~ 0.77</code>), chaining three quantized matrices inside a SwiGLU block empirically attenuates activations heavily (heuristically ~<code>0.77^3 = 0.46</code>). In a simulated quantization ablation on <code>OLMoE-1B-7B</code> (<code>benchmarks/exp36_olmoe_e12_ppl.cu</code>, which reconstructs E8-12b into Q8_0 for llama.cpp evaluation), replacing <code>s_ls</code> with the unclamped unbiased projection scale <code>s_unb = ||w||^2 / &lt;w, c&gt;</code> (zero extra scale bits) reduced 100% E8-12b Code perplexity <strong>20.7x</strong> from <code>626.46</code> down to <code>30.33</code> (WT2: <code>715.76 -&gt; 60.14</code>), while a 50/50 index-split mix of Q4_K + <code>s_rms</code> E8-12b reached <code>13.58</code> Code / <code>25.63</code> WT2 (vs. <code>8.73 / 13.94</code> Q4_K_M reference).
+</p>
+<div class="eq">
+  Packer v2 (tools/pack_htrq_e12.cu): s_pack = FP16(clip(s_unb, s_ls, 1.40 * s_ls))  |  Runtime v2: s_eff = 0.86 * s_pack
+</div>
+<p>
+  For production 320B packing (<code>tools/pack_htrq_e12.cu --from-gguf-trunk</code>), packing directly from GGUF source weights rather than re-quantizing an E8-16b <code>.yogo</code> file raised cosine similarity against FWHT-rotated GGUF weights from <code>0.8464</code> to <code>0.8806</code> (a 22.3% reduction in <code>1 - cos(theta)</code>). We clamp <code>s_unb</code> at <code>1.40 * s_ls</code> for numerical stability on noisy groups, and apply a global runtime multiplier of <code>0.86</code> (<code>src/glm5_next.cuh:1313-1326</code>) so the effective E8-12b reconstructed norm ratio (<code>~0.86 / 0.8806 = 0.977</code>) closely approximates co-resident E8-16b VRAM experts (<code>~0.95</code>) across all 45 layers without per-group re-packing.
+</p>
+
+<div class="fig-box">
+  <img src="fig3_unbiased_e12_and_stability_knee.png" alt="OLMoE Simulated 1.53-bpw Scale Ablation and 320B RDTE Throughput vs Loop Audit" />
+  <div class="caption">
+    <strong>Figure 3.</strong> (A) Simulated 1.53-bpw scaling ablation on <code>OLMoE-1B-7B</code> (<code>benchmarks/exp36_olmoe_e12_ppl.cu</code>) illustrating the 20.7x PPL drop from fixing L2 shrinkage. (B) Measured 320B decode throughput (both post-sieve sweep and 16-task interactive suite mean) versus loop-free rate across four prompts with a 420-token generation cap at three tested RDTE settings.
+  </div>
+</div>
+
+<h2>4. Zero-Renorm RDTE and CUDA-Graphed Runtime</h2>
+<p>
+  <strong>Zero-Renorm RDTE (<code>--rdte-ram</code>, CLI default <code>0.00</code>):</strong> When a cold RAM miss (E8-16b or E8-12b) carries normalized routing weight below <code>tau</code>, skipping that RAM expert saves CPU AVX2 compute. Retaining the remaining experts' original weights without renormalization (<code>src/glm5_next.cuh:2429-2436</code>) avoids inflating active branch magnitudes.
+</p>
+<p>
+  <strong>Dense CUDA Graphs &amp; Spin-Polling:</strong> Capturing 45 per-layer dense CUDA Graphs plus shared-expert graphs (<code>src/glm5_next.cuh:1650-1764</code>) and using <code>cudaDeviceScheduleSpin</code> with user-space <code>cudaEventQuery</code> + <code>_mm_pause()</code> polling reduces observed Windows WDDM synchronization overhead, bringing dense latency onto GPU 0's ~25 ms compute floor.
+</p>
+
+<h2>5. Controlled Experimental Results</h2>
+<p>
+  All 320B tests ran on <code>RTX 3080 Ti (12 GiB) + RTX 3060 (12 GiB) + Ryzen 7 5800X (8C/16T) + 64 GiB DDR4</code> with <code>--dyn-gb 2.60 --vault-gb 10.6 --ram-gb 46 --vram-e12</code> (<code>0.0 MB/tok</code> steady-state SSD, no external prior file). Raw outputs are archived in <code>benchmarks/results/</code>.
+</p>
+
+<h3>5.1 Controlled 7-Mode Perplexity &amp; Speed Sweep (GLM-5.3-Flash 320B)</h3>
+<p>
+  Teacher-forced exact log-softmax perplexity (<code>3 chunks x 256 tok</code> = 573 post-sieve scored transitions per domain; <code>benchmarks/results/glm5_ppl_sweep_clean.txt</code>). All three static index-order No-Sieve controls ran <strong>first</strong> on the unmodified startup preload before any Sieve swap touched VRAM:
+</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>Mode (0.0 MB/tok steady-state SSD)</th>
+      <th class="num">CODE PPL</th>
+      <th class="num">CODE tok/s</th>
+      <th class="num">CODE VRAM</th>
+      <th class="num">WT2 PPL</th>
+      <th class="num">WT2 tok/s</th>
+      <th class="num">WT2 VRAM</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Historical NVMe Reference (258.7 MB/tok SSD)</td>
+      <td class="num">ref</td>
+      <td class="num">2.51</td>
+      <td class="num">~20.0%</td>
+      <td class="num">ref</td>
+      <td class="num">2.51</td>
+      <td class="num">~20.0%</td>
+    </tr>
+    <tr>
+      <td>Control: No-Sieve Static (<code>rdte=0.00</code>)</td>
+      <td class="num">18.33</td>
+      <td class="num">6.01</td>
+      <td class="num">20.3%</td>
+      <td class="num">13.33</td>
+      <td class="num">6.11</td>
+      <td class="num">20.1%</td>
+    </tr>
+    <tr>
+      <td>Control: No-Sieve Static (<code>rdte=0.08</code>)</td>
+      <td class="num">20.19</td>
+      <td class="num">8.29</td>
+      <td class="num">20.3%</td>
+      <td class="num">14.35</td>
+      <td class="num">8.01</td>
+      <td class="num">20.1%</td>
+    </tr>
+    <tr>
+      <td>Control: No-Sieve Static (<code>rdte=0.10</code>)</td>
+      <td class="num">20.40</td>
+      <td class="num">9.11</td>
+      <td class="num">20.3%</td>
+      <td class="num">16.32</td>
+      <td class="num">8.99</td>
+      <td class="num">20.1%</td>
+    </tr>
+    <tr class="hl">
+      <td>Sieve Zero-Drop (<code>rdte=0.00</code>, 0% drop)</td>
+      <td class="num">19.01</td>
+      <td class="num">11.90</td>
+      <td class="num">49.3%</td>
+      <td class="num">13.36</td>
+      <td class="num">15.20</td>
+      <td class="num">61.7%</td>
+    </tr>
+    <tr>
+      <td>Ablation: Sieve Hard-Only (<code>0.80/0/0.20, 0.08</code>)</td>
+      <td class="num">19.29</td>
+      <td class="num">18.68</td>
+      <td class="num">50.5%</td>
+      <td class="num">14.15</td>
+      <td class="num">20.52</td>
+      <td class="num">62.5%</td>
+    </tr>
+    <tr class="hl">
+      <td>Sieve Balanced (<code>0.55/0.25/0.20, rdte=0.08</code>)</td>
+      <td class="num">19.27</td>
+      <td class="num">18.48</td>
+      <td class="num">49.8%</td>
+      <td class="num">14.06</td>
+      <td class="num">19.74</td>
+      <td class="num">61.5%</td>
+    </tr>
+    <tr>
+      <td>Sieve Fast (<code>0.55/0.25/0.20, rdte=0.10</code>)</td>
+      <td class="num">19.54</td>
+      <td class="num">21.17</td>
+      <td class="num">50.4%</td>
+      <td class="num">14.53</td>
+      <td class="num">22.55</td>
+      <td class="num">61.7%</td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="callout">
+  <strong>Controlled Placement Comparison:</strong> Against the fresh static baseline at <code>rdte=0.08</code>, Prompt Sieving increases post-sieve throughput by <strong>2.23x on CODE</strong> (<code>8.29 -&gt; 18.48 tok/s</code>) and <strong>2.46x on WT2</strong> (<code>8.01 -&gt; 19.74 tok/s</code>) while simultaneously <strong>improving perplexity on BOTH domains</strong> (CODE <code>-0.91</code>, WT2 <code>-0.30</code>). Adding the soft router distribution (<code>0.55/0.25/0.20</code>) further lowers perplexity versus Hard-Only (<code>0.80/0/0.20</code>) on both CODE and WT2. Pure-PCIe carve times ranged from <strong>0.89s to 2.55s</strong> across all 24 runs.
+</div>
+
+<h3>5.2 Interactive 16-Task Autoregressive Suite (<code>exp37_glm5_benchmark_suite.py</code>)</h3>
+<p>
+  Evaluated end-to-end over the HTTP SSE server (<code>temp=0.0</code>, exact raw JSON logs in <code>benchmarks/results/bench_rdte*.json</code>) across 6 GSM8K-style math problems, 6 Python coding tasks verified by live <code>exec()</code> unit tests, and 4 technical prompts with a 420-token generation cap (loop status verified both manually and via automated n-gram repetition detection; note that <code>Q4_aslr</code> under Balanced naturally terminated at 66 tokens). Interactive suite means are lower than post-sieve PPL-sweep rates because they include short-prompt variance and streaming/sampling overhead:
+</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>Operating Point (<code>--dyn-gb 2.60</code>)</th>
+      <th class="num">Math (6)</th>
+      <th class="num">Python exec() (6)</th>
+      <th class="num">420-tok-Cap Audit (4)</th>
+      <th class="num">Interactive Mean (Peak)</th>
+      <th class="num">Mean TTFT</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Sieve Zero-Drop (<code>rdte=0.00</code>)</td>
+      <td class="num">4 / 6</td>
+      <td class="num">6 / 6 (100%)</td>
+      <td class="num">4 / 4 loop-free</td>
+      <td class="num">9.84 (12.62) tok/s</td>
+      <td class="num">7.55 s</td>
+    </tr>
+    <tr class="hl">
+      <td>Sieve Balanced (<code>rdte=0.08</code>)</td>
+      <td class="num">4 / 6</td>
+      <td class="num">5 / 6 (83%)</td>
+      <td class="num">4 / 4 loop-free</td>
+      <td class="num">14.55 (18.80) tok/s</td>
+      <td class="num">5.68 s</td>
+    </tr>
+    <tr>
+      <td>Sieve Fast (<code>rdte=0.10</code>)</td>
+      <td class="num">5 / 6</td>
+      <td class="num">5 / 6 (83%)</td>
+      <td class="num">2 / 4 (2 looped &gt;250t)</td>
+      <td class="num">15.56 (19.78) tok/s</td>
+      <td class="num">5.29 s</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>6. Scope, Limitations &amp; Portability</h2>
+<ul>
+  <li><strong>Workload scope:</strong> Prompt Sieving targets local, single-user, and small-batch edge inference (1 to 4 users), where expert locality holds across a conversation. High-concurrency cloud batching mixes unrelated topics and diminishes locality. Dense models and coarse 8-expert MoEs also see smaller benefits than fine-grained MoEs.</li>
+  <li><strong>Empirical RDTE tradeoff &amp; Zero-Drop PPL shift:</strong> At <code>rdte=0.00</code>, quantization alone remains lossy relative to FP16, while zero routed experts are dropped. Across our four prompts with a 420-token generation cap, <code>rdte=0.08</code> remained 4/4 loop-free whereas <code>rdte=0.10</code> triggered repetition past ~250 tokens on 2 of 4 prompts; broader long-context evaluation is ongoing. At zero drop, CODE perplexity increased from <code>18.33</code> to <code>19.01</code> after placement while WT2 changed from <code>13.33</code> to <code>13.36</code>; because swaps are format-preserving, the source of this shift (such as CPU AVX2 vs. GPU CUDA kernel or accumulation-order differences) remains under investigation.</li>
+  <li><strong>Portability:</strong> Current binaries target Windows + NVIDIA CUDA (<code>sm_86</code>) + AVX2. The algorithms are hardware-agnostic: porting to Linux requires POSIX file/socket wrappers (and avoids WDDM overhead), while porting to macOS Apple Silicon (Metal/MLX) would bring 59 GiB 320B expert packing to 64+ GiB Unified Memory Macs and Unified-Memory &lt;-&gt; NVMe sieving to 671B+ models.</li>
+  <li><strong>Remaining headroom:</strong> GPU 0's 6.68 GiB Q6_K/Q8_0 dense trunk accounts for ~25 ms/tok; 4-bit dense compression is a promising next engineering step to both reduce dense latency and free ~2.5 GiB of GPU 0 VRAM.</li>
+</ul>
+
+<h2>7. Reproducibility</h2>
+<p>
+  Source code (<code>src/</code>), GPU packers (<code>tools/yogo_quant.cu</code> and <code>tools/pack_htrq_e12.cu</code>, built via <code>build_quant.bat</code>), CLI-parameterized benchmarks (<code>benchmarks/exp35_olmoe_sieve_universal.cu</code>, <code>benchmarks/exp36_olmoe_e12_ppl.cu</code>, <code>benchmarks/exp37_glm5_benchmark_suite.py</code>), and raw 320B sweep/suite logs (<code>benchmarks/results/</code>) are released under the MIT License at <code>https://github.com/YogoLabsAI/YogoEngine</code>. The controlled 320B sweep and interactive runs below require no external prior CSV (an optional corpus trace may be supplied via <code>--prior</code>).
+</p>
+<pre># 1. Build engine and E8-16b / E8-12b packers (VS 2022 + CUDA 12.x)
+build.bat &amp;&amp; build_quant.bat
+
+# 2. Pack hot E8-16b experts (.yogo, 2.0625 bpw) and cold E8-12b v2 experts (.e12, 1.53125 bpw) from GGUF
+build\yogo-quant.exe GLM-5.3-Flash-UD-IQ3_XXS-00001-of-00004.gguf GLM-5.3-Flash-YogoLattice-2.06bpw.yogo
+build\pack_htrq_e12.exe --from-gguf-trunk ^
+  GLM-5.3-Flash-UD-IQ3_XXS-00001-of-00004.gguf GLM-5.3-Flash-E8-12b-direct.e12
+
+# 3. Launch 320B Zero-NVMe Web Chat UI + OpenAI API (Balanced: --rdte-ram 0.08; Zero-Drop: 0.00)
+build\yogo-engine.exe GLM-5.3-Flash-UD-IQ3_XXS-00001-of-00004.gguf GLM-5.3-Flash-YogoLattice-2.06bpw.yogo ^
+  --cold-e12 GLM-5.3-Flash-E8-12b-direct.e12 ^
+  --ram-gb 46 --vault-gb 10.6 --dyn-gb 2.60 --sieve --vram-e12 --rdte-ram 0.08 --ctx 4096 --serve 8080</pre>
+
+</body>
+</html>

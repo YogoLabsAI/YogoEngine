@@ -13,6 +13,7 @@
 #include "kernels_e8_moe.cuh"
 #include "kernels_batch.cuh"
 #include "moe_transformer.cuh"
+#include "glm5_next.cuh"
 
 #include <chrono>
 #include <cstdio>
@@ -1214,6 +1215,22 @@ int main(int argc, char** argv) {
     bool dense_q8 = false;
     bool bench_batch = false;
     bool bench_spec = false;
+    bool glm_interactive = false;
+    bool glm_raw = false;
+    float glm_temp = 0.0f;
+    float glm_rdte_nvme = 0.0f;
+    float glm_rdte_ram = 0.0f;
+    float glm_cgte_tau = 0.0f;
+    int glm_tsd_k = 0;
+    int glm_mtp_k = 0;
+    bool glm_tsd_gpu0_draft = false;
+    bool glm_sieve = false;
+    int  glm_sieve_max_nvme = -1;
+    std::string glm_ppl_code, glm_ppl_wt2;
+    int glm_ppl_chunks = 3;
+    int glm_ppl_ctx = 256;
+    yogo::Glm5Options gopt;
+    gopt.max_ctx = 4096;
     std::string effort = "low";
     std::string api_key = "";
     bool bind_all = false;
@@ -1221,7 +1238,7 @@ int main(int argc, char** argv) {
     for (int i = 3; i < argc; ++i) {
         if (strcmp(argv[i], "--bench") == 0 && i + 1 < argc) n_gen = atoi(argv[++i]);
         else if (strcmp(argv[i], "--serve") == 0 && i + 1 < argc) serve_port = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) max_ctx = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) { max_ctx = atoi(argv[++i]); gopt.max_ctx = max_ctx; }
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
         else if (strcmp(argv[i], "--effort") == 0 && i + 1 < argc) effort = argv[++i];
         else if (strcmp(argv[i], "--api-key") == 0 && i + 1 < argc) api_key = argv[++i];
@@ -1231,12 +1248,733 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--dense-q8") == 0) dense_q8 = true;
         else if (strcmp(argv[i], "--bench-batch") == 0) bench_batch = true;
         else if (strcmp(argv[i], "--bench-spec") == 0) bench_spec = true;
+        else if (strcmp(argv[i], "--corg-eps") == 0 && i + 1 < argc) gopt.corg_eps = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--ram-gb") == 0 && i + 1 < argc) gopt.ram_gb = atof(argv[++i]);
+        else if (strcmp(argv[i], "--vault-gb") == 0 && i + 1 < argc) gopt.vault_gb = atof(argv[++i]);
+        else if (strcmp(argv[i], "--dyn-gb") == 0 && i + 1 < argc) gopt.dyn_gb = atof(argv[++i]);
+        else if (strcmp(argv[i], "--nvme-threads") == 0 && i + 1 < argc) gopt.nvme_threads = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--prior") == 0 && i + 1 < argc) gopt.prior_csv = argv[++i];
+        else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) glm_temp = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--rdte-nvme") == 0 && i + 1 < argc) glm_rdte_nvme = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--rdte-ram") == 0 && i + 1 < argc) glm_rdte_ram = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--cgte-tau") == 0 && i + 1 < argc) glm_cgte_tau = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--tsd") == 0 && i + 1 < argc) glm_tsd_k = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) glm_mtp_k = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--cold-e12") == 0 && i + 1 < argc) gopt.cold_e12_path = argv[++i];
+        else if (strcmp(argv[i], "--mtp-e12") == 0 && i + 1 < argc) gopt.mtp_e12_path = argv[++i];
+        else if (strcmp(argv[i], "--tsd-gpu0-draft") == 0) glm_tsd_gpu0_draft = true;
+        else if (strcmp(argv[i], "--sieve") == 0) glm_sieve = true;
+        else if (strcmp(argv[i], "--sieve-max-nvme") == 0 && i + 1 < argc) glm_sieve_max_nvme = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--vram-e12") == 0) gopt.vram_e12 = true;
+        else if (strcmp(argv[i], "--ppl-sweep") == 0 && i + 2 < argc) { glm_ppl_code = argv[++i]; glm_ppl_wt2 = argv[++i]; }
+        else if (strcmp(argv[i], "--ppl-chunks") == 0 && i + 1 < argc) glm_ppl_chunks = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--ppl-ctx") == 0 && i + 1 < argc) glm_ppl_ctx = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--no-vault") == 0) gopt.use_vault = false;
+        else if (strcmp(argv[i], "--no-cpu-ram") == 0) gopt.cpu_ram = false;
+        else if (strcmp(argv[i], "--no-direct-io") == 0) gopt.direct_io = false;
+        else if (strcmp(argv[i], "--interactive") == 0 || strcmp(argv[i], "-i") == 0) glm_interactive = true;
+        else if (strcmp(argv[i], "--raw") == 0) glm_raw = true;
     }
 
-    // Auto-dispatch Standard Transformer MoE (Qwen3-MoE / OLMoE) vs Hybrid GDP-SSM MoE (Mistral 5 / NemoChonk)
+    // Auto-dispatch Standard Transformer MoE (Qwen3-MoE / OLMoE), GLM-5-Next, or Hybrid GDP-SSM MoE (Mistral 5 / NemoChonk)
     {
         yogo::GGUFModel probe;
         if (!probe.load_gguf(gguf, false)) return 1;
+        if (probe.cfg.arch == "glm5-next") {
+            gopt.tsd_k = glm_tsd_k;
+            gopt.mtp_k = glm_mtp_k;
+            gopt.cgte_tau = glm_cgte_tau;
+            yogo::Glm5NextEngine glm;
+            if (!glm.load(gguf, e8, gopt)) return 1;
+            glm.rdte_nvme_tau = glm_rdte_nvme;
+            glm.rdte_ram_tau = glm_rdte_ram;
+            glm.tsd_gpu0_draft = glm_tsd_gpu0_draft;
+            glm.enable_sieve = glm_sieve;
+
+            auto run_one = [&](const std::string& ptxt, int max_new) {
+                glm.reset_state();
+                glm.reset_sieve();
+                glm.sieve_recording = glm.enable_sieve;
+                glm.stats = {};
+                auto pids = glm_raw ? glm.tok.encode(ptxt) : glm.encode_glm5_prompt(ptxt);
+                printf("\n[GLM5] Prompt (%zu tok): %s\n", pids.size(), ptxt.c_str());
+                auto t_pf0 = std::chrono::steady_clock::now();
+                int next_tok = 0;
+                int pos = 0;
+                for (size_t i = 0; i < pids.size(); ++i, ++pos) {
+                    next_tok = glm.forward_token(pids[i], pos, glm_temp, (i + 1 == pids.size()));
+                    if (glm.mtp_loaded && i + 1 < pids.size()) {
+                        glm.mtp_update_kv(pids[i + 1], glm.d_h_last, (int)i);
+                    }
+                }
+                glm.sieve_recording = false;
+                if (glm.enable_sieve) glm.apply_prompt_sieve(glm_sieve_max_nvme);
+                double ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
+                glm.print_stats("Prefill");
+                printf("  TTFT: %.1f ms\n\n[Output] ", ttft_ms);
+                fflush(stdout);
+
+                glm.stats = {};
+                if (glm_mtp_k > 0 && glm.mtp_loaded) {
+                    int K = std::min(glm_mtp_k, yogo::Glm5NextEngine::TSD_MAX_K);
+                    cudaSetDevice(glm.dev_fast);
+                    cudaMemcpyAsync(glm.d_mtp_h0, glm.d_h_last, (size_t)glm.D * 4, cudaMemcpyDeviceToDevice, glm.st_fast);
+                    auto t_gen0 = std::chrono::steady_clock::now();
+                    double draft_ms_tot = 0.0, verify_ms_tot = 0.0, replay_ms_tot = 0.0;
+                    uint64_t verify_nvme_b = 0, verify_ram_cnt = 0, verify_nvme_cnt = 0, verify_vault_cnt = 0, verify_dyn_cnt = 0;
+                    double verify_nvme_ms = 0.0;
+                    int emitted = 0, rounds = 0, accepted_drafts = 0, total_drafts = 0;
+                    int cur_tok = next_tok;
+                    bool tsd_dbg = (std::getenv("GLM5_TSD_DBG") != nullptr);
+                    while (emitted < max_new && pos < gopt.max_ctx - K - 1) {
+                        if (cur_tok == glm.model.cfg.eos_id || cur_tok == 154820 || cur_tok == 154827) break;
+                        auto td0 = std::chrono::steady_clock::now();
+                        glm.save_kda_ckpt();
+                        int vtoks[yogo::Glm5NextEngine::TSD_MAX_K + 1];
+                        vtoks[0] = cur_tok;
+                        float* h_in = glm.d_mtp_h0;
+                        float* h_out = glm.d_mtp_h1;
+                        int dt = cur_tok;
+                        for (int k = 0; k < K; ++k) {
+                            dt = glm.mtp_draft_step(dt, h_in, h_out, (pos - 1) + k);
+                            vtoks[k + 1] = dt;
+                            std::swap(h_in, h_out);
+                        }
+                        auto td1 = std::chrono::steady_clock::now();
+                        draft_ms_tot += std::chrono::duration<double, std::milli>(td1 - td0).count();
+
+                        glm.stats = {};
+                        int out_v[yogo::Glm5NextEngine::TSD_MAX_K + 1];
+                        glm.verify_batch_exact(vtoks, K + 1, pos, out_v);
+                        auto tv1 = std::chrono::steady_clock::now();
+                        verify_ms_tot += std::chrono::duration<double, std::milli>(tv1 - td1).count();
+                        verify_nvme_b += glm.stats.nvme_bytes;
+                        verify_nvme_ms += glm.stats.nvme_ms;
+                        verify_ram_cnt += glm.stats.misses_ram;
+                        verify_nvme_cnt += glm.stats.misses_nvme;
+                        verify_vault_cnt += glm.stats.hits_vault;
+                        verify_dyn_cnt += glm.stats.hits_dyn;
+
+                        int a = 0;
+                        while (a < K && out_v[a] == vtoks[a + 1]) a++;
+                        auto tr0 = std::chrono::steady_clock::now();
+                        if (a < K) glm.replay_kda_to(a, K + 1);
+                        for (int j = 1; j <= a; ++j) {
+                            glm.mtp_update_kv(vtoks[j], glm.d_tsd_norm + (size_t)(j - 1) * glm.D, pos + j - 1);
+                        }
+                        cudaMemcpyAsync(glm.d_mtp_h0, glm.d_tsd_norm + (size_t)a * glm.D, (size_t)glm.D * 4, cudaMemcpyDeviceToDevice, glm.st_fast);
+                        replay_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
+
+                        if (tsd_dbg) {
+                            fprintf(stderr, "\n[MTP_DBG r=%d pos=%d a=%d/%d]\n  vtoks:", rounds, pos, a, K);
+                            for (int j = 0; j <= K; ++j) fprintf(stderr, " %d(%s)", vtoks[j], glm.tok.decode_token(vtoks[j]).c_str());
+                            fprintf(stderr, "\n  out_v:");
+                            for (int j = 0; j <= K; ++j) fprintf(stderr, " %d(%s)", out_v[j], glm.tok.decode_token(out_v[j]).c_str());
+                            fprintf(stderr, "\n");
+                        }
+                        rounds++;
+                        total_drafts += K;
+                        accepted_drafts += a;
+
+                        for (int j = 0; j <= a && emitted < max_new; ++j) {
+                            int t_emit = vtoks[j];
+                            if (t_emit == glm.model.cfg.eos_id || t_emit == 154820 || t_emit == 154827) { emitted = max_new; break; }
+                            printf("%s", glm.tok.decode_token(t_emit).c_str());
+                            fflush(stdout);
+                            emitted++;
+                        }
+                        pos += (a + 1);
+                        cur_tok = out_v[a];
+                    }
+                    double gen_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_gen0).count();
+                    uint64_t vt = verify_vault_cnt + verify_dyn_cnt + verify_ram_cnt + verify_nvme_cnt;
+                    printf("\n[MTP K=%d] %d tok | %.2f tok/s | %.1f ms/tok | rounds=%d | avg_tok/round=%.2f | draft_accept=%.1f%% (%d/%d)\n",
+                           K, emitted, emitted / std::max(1e-6, gen_ms / 1000.0), gen_ms / std::max(1, emitted),
+                           rounds, (double)emitted / std::max(1, rounds),
+                           100.0 * accepted_drafts / std::max(1, total_drafts), accepted_drafts, total_drafts);
+                    printf("  Timing/round: draft=%.1f ms (%.1f ms/draft) | verify=%.1f ms (nvme=%.1f ms, %.1f MB/rd, %.1f MB/tok, %.0f MB/s) | replay+kv=%.2f ms\n",
+                           draft_ms_tot / std::max(1, rounds), draft_ms_tot / std::max(1, total_drafts),
+                           verify_ms_tot / std::max(1, rounds), verify_nvme_ms / std::max(1, rounds),
+                           (verify_nvme_b / 1e6) / std::max(1, rounds), (verify_nvme_b / 1e6) / std::max(1, emitted),
+                           (verify_nvme_b / 1e6) / std::max(1e-6, verify_nvme_ms / 1000.0),
+                           replay_ms_tot / std::max(1, rounds));
+                    printf("  Verify unique experts: vault=%.1f%% dyn=%.1f%% ram=%.1f%% nvme=%.1f%% (%.1f uniq/layer/round)\n",
+                           100.0 * verify_vault_cnt / std::max<uint64_t>(1, vt),
+                           100.0 * verify_dyn_cnt / std::max<uint64_t>(1, vt),
+                           100.0 * verify_ram_cnt / std::max<uint64_t>(1, vt),
+                           100.0 * verify_nvme_cnt / std::max<uint64_t>(1, vt),
+                           (double)vt / std::max(1, rounds * 42));
+                } else if (glm_tsd_k > 0) {
+                    int K = std::min(glm_tsd_k, yogo::Glm5NextEngine::TSD_MAX_K);
+                    auto t_gen0 = std::chrono::steady_clock::now();
+                    double draft_ms_tot = 0.0, verify_ms_tot = 0.0, replay_ms_tot = 0.0;
+                    uint64_t verify_nvme_b = 0, verify_ram_cnt = 0, verify_nvme_cnt = 0, verify_vault_cnt = 0, verify_dyn_cnt = 0;
+                    double verify_nvme_ms = 0.0;
+                    int emitted = 0, rounds = 0, accepted_drafts = 0, total_drafts = 0;
+                    int cur_tok = next_tok;
+                    bool tsd_dbg = (std::getenv("GLM5_TSD_DBG") != nullptr);
+                    while (emitted < max_new && pos < gopt.max_ctx - K - 1) {
+                        if (cur_tok == glm.model.cfg.eos_id || cur_tok == 154820 || cur_tok == 154827) break;
+                        auto td0 = std::chrono::steady_clock::now();
+                        glm.save_kda_ckpt();
+                        // Draft K tokens using VRAM-only boundary (0 RAM/NVMe reads!)
+                        glm.vram_only_draft = true;
+                        glm.vram_only_renorm = false;
+                        int vtoks[yogo::Glm5NextEngine::TSD_MAX_K + 1];
+                        vtoks[0] = cur_tok;
+                        int dp = pos;
+                        int dt = cur_tok;
+                        for (int k = 0; k < K; ++k) {
+                            dt = glm.forward_token(dt, dp++, 0.0f, true);
+                            vtoks[k + 1] = dt;
+                        }
+                        auto td1 = std::chrono::steady_clock::now();
+                        draft_ms_tot += std::chrono::duration<double, std::milli>(td1 - td0).count();
+                        // Rollback and batch-verify ALL B = K+1 tokens with deduplicated cold fetch!
+                        glm.vram_only_draft = false;
+                        glm.stats = {};
+                        glm.restore_kda_ckpt();
+                        int out_v[yogo::Glm5NextEngine::TSD_MAX_K + 1];
+                        glm.verify_batch_exact(vtoks, K + 1, pos, out_v);
+                        auto tv1 = std::chrono::steady_clock::now();
+                        verify_ms_tot += std::chrono::duration<double, std::milli>(tv1 - td1).count();
+                        verify_nvme_b += glm.stats.nvme_bytes;
+                        verify_nvme_ms += glm.stats.nvme_ms;
+                        verify_ram_cnt += glm.stats.misses_ram;
+                        verify_nvme_cnt += glm.stats.misses_nvme;
+                        verify_vault_cnt += glm.stats.hits_vault;
+                        verify_dyn_cnt += glm.stats.hits_dyn;
+
+                        int a = 0;
+                        while (a < K && out_v[a] == vtoks[a + 1]) a++;
+                        if (a < K) {
+                            auto tr0 = std::chrono::steady_clock::now();
+                            glm.replay_kda_to(a, K + 1);
+                            replay_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
+                        }
+                        if (tsd_dbg) {
+                            fprintf(stderr, "\n[TSD_DBG r=%d pos=%d a=%d/%d]\n  vtoks:", rounds, pos, a, K);
+                            for (int j = 0; j <= K; ++j) fprintf(stderr, " %d(%s)", vtoks[j], glm.tok.decode_token(vtoks[j]).c_str());
+                            fprintf(stderr, "\n  out_v:");
+                            for (int j = 0; j <= K; ++j) fprintf(stderr, " %d(%s)", out_v[j], glm.tok.decode_token(out_v[j]).c_str());
+                            fprintf(stderr, "\n");
+                        }
+                        rounds++;
+                        total_drafts += K;
+                        accepted_drafts += a;
+
+                        // Emit cur_tok + accepted drafts (a+1 tokens verified exact!)
+                        for (int j = 0; j <= a && emitted < max_new; ++j) {
+                            int t_emit = vtoks[j];
+                            if (t_emit == glm.model.cfg.eos_id || t_emit == 154820 || t_emit == 154827) { emitted = max_new; break; }
+                            printf("%s", glm.tok.decode_token(t_emit).c_str());
+                            fflush(stdout);
+                            emitted++;
+                        }
+                        pos += (a + 1);
+                        cur_tok = out_v[a];
+                    }
+                    double gen_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_gen0).count();
+                    uint64_t vt = verify_vault_cnt + verify_dyn_cnt + verify_ram_cnt + verify_nvme_cnt;
+                    printf("\n[TSD K=%d] %d tok | %.2f tok/s | %.1f ms/tok | rounds=%d | avg_tok/round=%.2f | draft_accept=%.1f%% (%d/%d)\n",
+                           K, emitted, emitted / std::max(1e-6, gen_ms / 1000.0), gen_ms / std::max(1, emitted),
+                           rounds, (double)emitted / std::max(1, rounds),
+                           100.0 * accepted_drafts / std::max(1, total_drafts), accepted_drafts, total_drafts);
+                    printf("  Timing/round: draft=%.1f ms (%.1f ms/draft) | verify=%.1f ms (nvme=%.1f ms, %.1f MB/rd, %.1f MB/tok, %.0f MB/s) | replay=%.2f ms\n",
+                           draft_ms_tot / std::max(1, rounds), draft_ms_tot / std::max(1, total_drafts),
+                           verify_ms_tot / std::max(1, rounds), verify_nvme_ms / std::max(1, rounds),
+                           (verify_nvme_b / 1e6) / std::max(1, rounds), (verify_nvme_b / 1e6) / std::max(1, emitted),
+                           (verify_nvme_b / 1e6) / std::max(1e-6, verify_nvme_ms / 1000.0),
+                           replay_ms_tot / std::max(1, rounds));
+                    printf("  Verify unique experts: vault=%.1f%% dyn=%.1f%% ram=%.1f%% nvme=%.1f%% (%.1f uniq/layer/round)\n",
+                           100.0 * verify_vault_cnt / std::max<uint64_t>(1, vt),
+                           100.0 * verify_dyn_cnt / std::max<uint64_t>(1, vt),
+                           100.0 * verify_ram_cnt / std::max<uint64_t>(1, vt),
+                           100.0 * verify_nvme_cnt / std::max<uint64_t>(1, vt),
+                           (double)vt / std::max(1, rounds * 42));
+                } else if (glm_cgte_tau > 0.0f) {
+                    // Live Confidence-Gated Tier Escalation (ATE):
+                    // Fast VRAM+RAM pass (0 NVMe!) -> escalate to full (or RDTE) ONLY when margin < cgte_tau!
+                    auto t_gen0 = std::chrono::steady_clock::now();
+                    int emitted = 0, escalated = 0;
+                    double fast_ms = 0.0, esc_ms = 0.0;
+                    for (int g = 0; g < max_new && pos < gopt.max_ctx; ++g, ++pos) {
+                        if (next_tok == glm.model.cfg.eos_id || next_tok == 154820 || next_tok == 154827) break;
+                        std::string s = glm.tok.decode_token(next_tok);
+                        printf("%s", s.c_str());
+                        fflush(stdout);
+                        emitted++;
+                        int in_tok = next_tok;
+                        glm.save_kda_ckpt();
+                        glm.rdte_nvme_tau = 1.0f; // Tier B: VRAM + RAM (0 NVMe)
+                        auto t0 = std::chrono::steady_clock::now();
+                        int cand = glm.forward_token(in_tok, pos, glm_temp, true);
+                        double df = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                        fast_ms += df;
+                        if (glm.last_margin >= glm_cgte_tau) {
+                            next_tok = cand;
+                        } else {
+                            escalated++;
+                            glm.restore_kda_ckpt();
+                            glm.rdte_nvme_tau = glm_rdte_nvme; // Escalate to full exact (0.0) or RDTE (e.g. 0.10)
+                            auto t1 = std::chrono::steady_clock::now();
+                            next_tok = glm.forward_token(in_tok, pos, glm_temp, true);
+                            esc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+                        }
+                    }
+                    double gen_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_gen0).count();
+                    printf("\n[CGTE tau=%.2f rdte=%.2f] %d tok | %.2f tok/s | %.1f ms/tok | escalated=%.1f%% (%d/%d) | fast=%.1f ms/tok | esc=%.1f ms/esc\n",
+                           glm_cgte_tau, glm_rdte_nvme, emitted,
+                           emitted / std::max(1e-6, gen_ms / 1000.0), gen_ms / std::max(1, emitted),
+                           100.0 * escalated / std::max(1, emitted), escalated, emitted,
+                           fast_ms / std::max(1, emitted),
+                           escalated ? esc_ms / escalated : 0.0);
+                    glm.print_stats("CGTE-Total-Stats");
+                } else {
+                    for (int g = 0; g < max_new && pos < gopt.max_ctx; ++g, ++pos) {
+                        if (next_tok == glm.model.cfg.eos_id || next_tok == 154820 || next_tok == 154827) break;
+                        if (next_tok == 154841) printf("<think>");
+                        else if (next_tok == 154842) printf("</think>\n");
+                        else {
+                            std::string s = glm.tok.decode_token(next_tok);
+                            printf("%s", s.c_str());
+                        }
+                        fflush(stdout);
+                        next_tok = glm.forward_token(next_tok, pos, glm_temp, true);
+                    }
+                    printf("\n");
+                    glm.print_stats("Decode");
+                }
+            };
+
+            if (!glm_ppl_code.empty()) {
+                auto load_tok_file = [&](const std::string& path, int max_toks) -> std::vector<int> {
+                    std::ifstream ifs(path, std::ios::binary);
+                    std::string s((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                    if (s.size() > (size_t)max_toks * 8) s.resize((size_t)max_toks * 8);
+                    auto ids = glm.tok.encode(s);
+                    if ((int)ids.size() > max_toks) ids.resize(max_toks);
+                    return ids;
+                };
+                int n_chunks = glm_ppl_chunks, C = glm_ppl_ctx, pf_cut = 64;
+                auto code_ids = load_tok_file(glm_ppl_code, n_chunks * C + 16);
+                auto wt2_ids  = load_tok_file(glm_ppl_wt2,  n_chunks * C + 16);
+                printf("\n=== GLM-5.3-Flash 320B EXACT PERPLEXITY & SPEED SWEEP (chunks=%d x ctx=%d, sieve_at=%d, vram_e12=%d) ===\n",
+                       n_chunks, C, pf_cut, gopt.vram_e12 ? 1 : 0);
+                printf("  Loaded tokens: CODE=%zu | WT2=%zu\n", code_ids.size(), wt2_ids.size());
+                fflush(stdout);
+
+                struct PplMode { const char* name; bool sieve; float rdte_ram; float wh, ws, wp; };
+                // Run uncontaminated static-prior No-Sieve controls FIRST before any Sieve swap alters VRAM!
+                std::vector<PplMode> modes = {
+                    {"NoSieve-Static (rdte=0.00)",  false, 0.00f, 0.55f, 0.25f, 0.20f},
+                    {"NoSieve-Static (rdte=0.08)",  false, 0.08f, 0.55f, 0.25f, 0.20f},
+                    {"NoSieve-Static (rdte=0.10)",  false, 0.10f, 0.55f, 0.25f, 0.20f},
+                    {"Sieve-ZeroDrop (rdte=0.00)",  true,  0.00f, 0.55f, 0.25f, 0.20f},
+                    {"Sieve-HardOnly (rdte=0.08)",  true,  0.08f, 0.80f, 0.00f, 0.20f},
+                    {"Sieve-Balanced (rdte=0.08)",  true,  0.08f, 0.55f, 0.25f, 0.20f},
+                    {"Sieve-Fast     (rdte=0.10)",  true,  0.10f, 0.55f, 0.25f, 0.20f},
+                };
+
+                auto eval_domain = [&](const std::vector<int>& ids, const PplMode& pm,
+                                       double& out_ppl_post, double& out_ppl_all, double& out_toks, double& out_vram, double& out_corg) {
+                    glm.enable_sieve = pm.sieve;
+                    glm.rdte_ram_tau = pm.rdte_ram;
+                    double nll_post = 0.0, nll_all = 0.0;
+                    int cnt_post = 0, cnt_all = 0;
+                    double post_ms = 0.0;
+                    uint64_t h_vram = 0, h_tot = 0, h_corg = 0;
+                    for (int ch = 0; ch < n_chunks; ++ch) {
+                        int base = ch * C;
+                        if (base + C > (int)ids.size()) break;
+                        glm.reset_state();
+                        glm.reset_sieve();
+                        glm.sieve_recording = pm.sieve;
+                        glm.stats = {};
+                        for (int i = 0; i < C - 1; ++i) {
+                            if (i == pf_cut) {
+                                glm.sieve_recording = false;
+                                if (pm.sieve) glm.apply_prompt_sieve(glm_sieve_max_nvme, pm.wh, pm.ws, pm.wp);
+                                glm.stats = {};
+                            }
+                            glm.forward_token(ids[base + i], i, 0.0f, true);
+                            double nll = glm.eval_last_nll(ids[base + i + 1]);
+                            nll_all += nll; cnt_all++;
+                            if (i >= pf_cut) { nll_post += nll; cnt_post++; }
+                        }
+                        post_ms += glm.stats.total_ms;
+                        h_vram += glm.stats.hits_vault + glm.stats.hits_dyn;
+                        h_corg += glm.stats.skipped_corg;
+                        h_tot  += glm.stats.hits_vault + glm.stats.hits_dyn + glm.stats.misses_ram + glm.stats.misses_nvme + glm.stats.skipped_corg;
+                    }
+                    out_ppl_post = exp(nll_post / std::max(1, cnt_post));
+                    out_ppl_all  = exp(nll_all  / std::max(1, cnt_all));
+                    out_toks = cnt_post / std::max(1e-6, post_ms / 1000.0);
+                    out_vram = 100.0 * (double)h_vram / std::max<uint64_t>(1, h_tot);
+                    out_corg = 100.0 * (double)h_corg / std::max<uint64_t>(1, h_tot);
+                };
+
+                for (const auto& m : modes) {
+                    double pc_post, pc_all, tc, vc, cc;
+                    double pw_post, pw_all, tw, vw, cw;
+                    eval_domain(code_ids, m, pc_post, pc_all, tc, vc, cc);
+                    eval_domain(wt2_ids,  m, pw_post, pw_all, tw, vw, cw);
+                    printf("  %-26s | CODE PPL=%.4f (all=%.4f) @ %5.2f tok/s (VRAM=%4.1f%% drop=%4.1f%%) | WT2 PPL=%.4f (all=%.4f) @ %5.2f tok/s (VRAM=%4.1f%% drop=%4.1f%%)\n",
+                           m.name, pc_post, pc_all, tc, vc, cc, pw_post, pw_all, tw, vw, cw);
+                    fflush(stdout);
+                }
+                return 0;
+            }
+
+            if (serve_port > 0) {
+                std::mt19937 rng((unsigned int)std::chrono::steady_clock::now().time_since_epoch().count());
+                std::vector<int> live_tokens;
+                std::vector<yogo::ChatMessage> live_msgs;
+                std::string live_effort;
+                bool sieve_carved = false;
+                std::string badge = "GLM-5.3-Flash 320B &middot; Zero-NVMe";
+                if (glm.enable_sieve) badge += " Prompt Sieve";
+
+                yogo::run_http_server(serve_port, [&](const yogo::ChatRequest& req, std::function<bool(const std::string&, bool)> on_tok, std::function<void(const yogo::ToolCall&)> on_tool) {
+                    (void)on_tool;
+                    bool in_think = false;
+                    // Fast exact multi-turn KV/KDA continuation: if req.messages extends live_msgs with same effort,
+                    // encode ONLY the newly appended turn tokens and continue from live_tokens.size()!
+                    bool msg_prefix_hit = (!live_tokens.empty() && !live_msgs.empty() &&
+                                           req.reasoning_effort == live_effort &&
+                                           req.messages.size() > live_msgs.size());
+                    if (msg_prefix_hit) {
+                        for (size_t i = 0; i < live_msgs.size(); ++i) {
+                            if (req.messages[i].role != live_msgs[i].role || req.messages[i].content != live_msgs[i].content) {
+                                msg_prefix_hit = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    std::vector<int> prompt_ids;
+                    size_t start_pos = 0;
+                    if (msg_prefix_hit) {
+                        prompt_ids = live_tokens;
+                        start_pos = live_tokens.size();
+                        bool no_think = (req.reasoning_effort == "none" || req.reasoning_effort == "off");
+                        auto append_enc = [&](const std::string& s) {
+                            if (s.empty()) return;
+                            auto v = glm.tok.encode(s);
+                            prompt_ids.insert(prompt_ids.end(), v.begin(), v.end());
+                        };
+                        for (size_t i = live_msgs.size(); i < req.messages.size(); ++i) {
+                            const auto& m = req.messages[i];
+                            if (m.role == "user") { prompt_ids.push_back(154827); append_enc(m.content); }
+                            else if (m.role == "system") { prompt_ids.push_back(154826); append_enc(m.content); }
+                            else if (m.role == "tool") { prompt_ids.push_back(154829); append_enc(m.content); }
+                            else if (m.role == "assistant") { prompt_ids.push_back(154828); prompt_ids.push_back(154841); prompt_ids.push_back(154842); append_enc(m.content); }
+                        }
+                        prompt_ids.push_back(154828); // <|assistant|>
+                        prompt_ids.push_back(154841); // <think>
+                        if (no_think) { prompt_ids.push_back(154842); in_think = false; }
+                        else { in_think = true; }
+                    } else {
+                        prompt_ids = glm.encode_glm5_messages(req.messages, req.reasoning_effort, in_think);
+                        glm.reset_state();
+                        live_tokens.clear();
+                        live_msgs.clear();
+                        sieve_carved = false;
+                    }
+                    if ((int)prompt_ids.size() >= gopt.max_ctx - 32) {
+                        prompt_ids.resize(gopt.max_ctx - 32);
+                    }
+
+                    bool do_sieve = (glm.enable_sieve && !sieve_carved);
+                    if (do_sieve) {
+                        glm.reset_sieve();
+                        glm.sieve_recording = true;
+                    }
+                    glm.stats = {};
+
+                    printf("[YogoServer-GLM5] Request: %zu msg(s), %zu prompt tok (cached %zu, prefill %zu), effort=%s, temp=%.2f\n",
+                           req.messages.size(), prompt_ids.size(), start_pos, prompt_ids.size() - start_pos,
+                           req.reasoning_effort.c_str(), req.temperature);
+                    fflush(stdout);
+
+                    auto tp0 = std::chrono::steady_clock::now();
+                    for (size_t i = start_pos; i < prompt_ids.size(); ++i) {
+                        glm.forward_token(prompt_ids[i], (int)i, 0.0f, (i + 1 == prompt_ids.size()));
+                    }
+                    live_tokens = prompt_ids;
+                    glm.sieve_recording = false;
+                    if (do_sieve) {
+                        glm.apply_prompt_sieve(glm_sieve_max_nvme);
+                        sieve_carved = true;
+                    }
+                    double pre_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+
+                    std::vector<int> recent;
+                    recent.reserve(64);
+                    float eff_temp = (glm_temp > 0.0f) ? glm_temp : req.temperature;
+                    int next_tok = glm.sample_top32(eff_temp, req.top_p, recent, rng, 1.05f);
+
+                    glm.stats = {};
+                    int cur_pos = (int)prompt_ids.size();
+                    int limit = std::min(req.max_tokens, gopt.max_ctx - cur_pos - 1);
+                    int generated = 0;
+                    std::string assistant_visible;
+                    int adapt_rec_left = 0;
+                    int adapt_cooldown = 0;
+                    uint64_t win_vram = 0, win_tot = 0;
+                    int win_toks = 0;
+                    auto td0 = std::chrono::steady_clock::now();
+                    for (int g = 0; g < limit; ++g) {
+                        if (next_tok == glm.model.cfg.eos_id || next_tok == 154820 || next_tok == 154827) {
+                            break;
+                        }
+                        if (next_tok == 154841) {
+                            in_think = true;
+                        } else if (next_tok == 154842) {
+                            in_think = false;
+                        } else {
+                            std::string piece = glm.tok.decode_token(next_tok);
+                            if (!piece.empty()) {
+                                if (!in_think) assistant_visible += piece;
+                                if (!on_tok(piece, in_think)) break;
+                            }
+                        }
+                        generated++;
+                        recent.push_back(next_tok);
+                        if (recent.size() > 64) recent.erase(recent.begin());
+
+                        // Adaptive Mid-Generation Sieve: if rolling 16-tok VRAM hit drops <40% (topic shift on Turn 2+),
+                        // record 8 tokens of router activations and run a ~1s pure-PCIe Sieve refresh!
+                        uint64_t b_v = glm.stats.hits_vault + glm.stats.hits_dyn;
+                        uint64_t b_t = b_v + glm.stats.misses_ram + glm.stats.misses_nvme + glm.stats.skipped_corg;
+                        glm.forward_token(next_tok, cur_pos++, 0.0f, true);
+                        uint64_t a_v = glm.stats.hits_vault + glm.stats.hits_dyn;
+                        uint64_t a_t = a_v + glm.stats.misses_ram + glm.stats.misses_nvme + glm.stats.skipped_corg;
+                        win_vram += (a_v - b_v);
+                        win_tot  += (a_t - b_t);
+                        win_toks++;
+                        if (glm.enable_sieve && gopt.vram_e12) {
+                            if (adapt_rec_left > 0) {
+                                if (--adapt_rec_left == 0) {
+                                    glm.sieve_recording = false;
+                                    glm.apply_prompt_sieve(glm_sieve_max_nvme);
+                                    adapt_cooldown = 48;
+                                    win_vram = 0; win_tot = 0; win_toks = 0;
+                                }
+                            } else if (adapt_cooldown > 0) {
+                                adapt_cooldown--;
+                            } else if (win_toks >= 16) {
+                                double vr = (double)win_vram / std::max<uint64_t>(1, win_tot);
+                                win_vram = 0; win_tot = 0; win_toks = 0;
+                                if (vr < 0.40) {
+                                    glm.reset_sieve();
+                                    glm.sieve_recording = true;
+                                    adapt_rec_left = 8;
+                                }
+                            }
+                        }
+
+                        live_tokens.push_back(next_tok);
+                        next_tok = glm.sample_top32(eff_temp, req.top_p, recent, rng, 1.05f);
+                    }
+                    glm.sieve_recording = false;
+                    live_msgs = req.messages;
+                    live_msgs.push_back({"assistant", assistant_visible});
+                    live_effort = req.reasoning_effort;
+                    double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
+                    size_t prefilled = prompt_ids.size() - start_pos;
+                    printf("[YogoServer-GLM5] Done: prefill %.1f tok/s (%zu tok in %.2fs) | decode %.2f tok/s (%d tok in %.2fs)\n",
+                           prefilled / std::max(0.001, pre_s), prefilled, pre_s,
+                           generated / std::max(0.001, dec_s), generated, dec_s);
+                    glm.print_stats("Serve-Decode");
+                    fflush(stdout);
+                }, api_key, bind_all, gopt.max_ctx, "glm-5.3-flash-yogo", badge, "GLM-5.3-Flash 320B");
+                return 0;
+            }
+
+            if (std::getenv("GLM5_TSD_TEST") != nullptr) {
+                auto pids = glm_raw ? glm.tok.encode(prompt) : glm.encode_glm5_prompt(prompt);
+                printf("\n=== TIER-SPECULATIVE SELF-DECODING (TSD) ACCEPTANCE TEST ===\n");
+                // 1. Full exact reference sequence
+                glm.reset_state(); glm.stats = {}; glm.vram_only_draft = false;
+                std::vector<int> full_seq = pids;
+                int nt = 0, pos = 0;
+                for (size_t i = 0; i < pids.size(); ++i, ++pos)
+                    nt = glm.forward_token(pids[i], pos, 0.0f, (i + 1 == pids.size()));
+                glm.stats = {};
+                std::vector<int> ref_gen;
+                for (int g = 0; g < n_gen && pos < gopt.max_ctx; ++g, ++pos) {
+                    ref_gen.push_back(nt);
+                    full_seq.push_back(nt);
+                    nt = glm.forward_token(nt, pos, 0.0f, true);
+                }
+                glm.print_stats("Full Exact");
+                printf("[Full Text] ");
+                for (int id : ref_gen) printf("%s", glm.tok.decode_token(id).c_str());
+                printf("\n");
+
+                // 2. VRAM-only self-draft teacher-forced acceptance rate (renorm=false and renorm=true)
+                for (int rn = 0; rn <= 1; ++rn) {
+                    glm.reset_state(); glm.stats = {};
+                    glm.vram_only_draft = true;
+                    glm.vram_only_renorm = (rn == 1);
+                    int p = 0;
+                    for (size_t i = 0; i < pids.size(); ++i, ++p)
+                        nt = glm.forward_token(pids[i], p, 0.0f, (i + 1 == pids.size()));
+                    glm.stats = {};
+                    int matches = 0, streak_sum = 0, cur_streak = 0, n_streaks = 0;
+                    for (size_t g = 0; g < ref_gen.size(); ++g) {
+                        bool ok = (nt == ref_gen[g]);
+                        if (ok) { matches++; cur_streak++; }
+                        else { streak_sum += cur_streak; n_streaks++; cur_streak = 0; }
+                        nt = glm.forward_token(ref_gen[g], p++, 0.0f, true);
+                    }
+                    double alpha = (double)matches / std::max(1, (int)ref_gen.size());
+                    double avg_k4 = (1.0 - pow(alpha, 5.0)) / std::max(1e-6, 1.0 - alpha);
+                    double avg_k6 = (1.0 - pow(alpha, 7.0)) / std::max(1e-6, 1.0 - alpha);
+                    glm.print_stats(rn ? "TSD Draft (renorm=1)" : "TSD Draft (renorm=0)");
+                    printf("  Exact Acceptance alpha = %.1f%% (%d/%zu) | Expected tok/verify: K=4 -> %.2fx | K=6 -> %.2fx\n",
+                           alpha * 100.0, matches, ref_gen.size(), avg_k4, avg_k6);
+                    (void)streak_sum; (void)n_streaks;
+                }
+                return 0;
+            }
+            if (std::getenv("GLM5_CGTE_TEST") != nullptr) {
+                bool base_ram = (std::getenv("GLM5_CGTE_RAM") != nullptr);
+                auto pids = glm_raw ? glm.tok.encode(prompt) : glm.encode_glm5_prompt(prompt);
+                printf("\n=== CONFIDENCE-GATED TIER ESCALATION (CGTE) AUROC PROBE (base=%s) ===\n", base_ram ? "VRAM+RAM(0-NVMe)" : "VRAM-only");
+                glm.reset_state(); glm.stats = {}; glm.vram_only_draft = false; glm.rdte_nvme_tau = 0.0f;
+                int nt = 0, pos = 0;
+                for (size_t i = 0; i < pids.size(); ++i, ++pos)
+                    nt = glm.forward_token(pids[i], pos, 0.0f, (i + 1 == pids.size()));
+                std::vector<int> ref_gen;
+                for (int g = 0; g < n_gen && pos < gopt.max_ctx; ++g, ++pos) {
+                    ref_gen.push_back(nt);
+                    nt = glm.forward_token(nt, pos, 0.0f, true);
+                }
+                glm.reset_state(); glm.stats = {};
+                if (base_ram) { glm.vram_only_draft = false; glm.rdte_nvme_tau = 1.0f; }
+                else { glm.vram_only_draft = true; glm.vram_only_renorm = false; glm.rdte_nvme_tau = 0.0f; }
+                int p = 0;
+                for (size_t i = 0; i < pids.size(); ++i, ++p)
+                    nt = glm.forward_token(pids[i], p, 0.0f, (i + 1 == pids.size()));
+                struct Row { int ok; float margin, p1, cold_w, nvme_w, nvme_max; };
+                std::vector<Row> rows;
+                for (size_t g = 0; g < ref_gen.size(); ++g) {
+                    int ok = (nt == ref_gen[g]) ? 1 : 0;
+                    rows.push_back({ok, glm.last_margin, glm.last_top1_prob, glm.last_cold_w_frac, glm.last_nvme_w_frac, glm.last_nvme_w_max});
+                    nt = glm.forward_token(ref_gen[g], p++, 0.0f, true);
+                }
+                auto auroc = [&](auto fn) {
+                    int n1 = 0, n0 = 0; double wins = 0.0;
+                    for (const auto& a : rows) if (a.ok) n1++; else n0++;
+                    if (n1 == 0 || n0 == 0) return 0.5;
+                    for (const auto& a : rows) if (a.ok) {
+                        for (const auto& b : rows) if (!b.ok) {
+                            float fa = fn(a), fb = fn(b);
+                            if (fa > fb) wins += 1.0; else if (fa == fb) wins += 0.5;
+                        }
+                    }
+                    return wins / ((double)n1 * n0);
+                };
+                int ok_tot = 0; for (auto& r : rows) ok_tot += r.ok;
+                printf("Prompt: %s | N=%zu | base_agree=%.1f%% (%d/%zu)\n",
+                       prompt.c_str(), rows.size(), 100.0 * ok_tot / rows.size(), ok_tot, rows.size());
+                printf("AUROC predicting VRAM==Full:\n");
+                printf("  margin(top1-top2) : %.3f\n", auroc([](const Row& r){ return r.margin; }));
+                printf("  top1_prob(top32)  : %.3f\n", auroc([](const Row& r){ return r.p1; }));
+                printf("  -cold_w_frac      : %.3f\n", auroc([](const Row& r){ return -r.cold_w; }));
+                printf("  -nvme_w_frac      : %.3f\n", auroc([](const Row& r){ return -r.nvme_w; }));
+                printf("  -nvme_w_max       : %.3f\n", auroc([](const Row& r){ return -r.nvme_max; }));
+                printf("Margin gate frontier (skip RAM+NVMe if margin >= tau):\n");
+                for (float tau : {0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f}) {
+                    int skipped = 0, sk_ok = 0;
+                    for (auto& r : rows) if (r.margin >= tau) { skipped++; sk_ok += r.ok; }
+                    printf("  tau=%3.1f: skip=%5.1f%% (%2d/%2zu) | skipped_exact=%5.1f%% (%2d/%2d) | total_exact=%5.1f%%\n",
+                           tau, 100.0 * skipped / rows.size(), skipped, rows.size(),
+                           skipped ? 100.0 * sk_ok / skipped : 0.0, sk_ok, skipped,
+                           100.0 * (sk_ok + (int)rows.size() - skipped) / rows.size());
+                }
+                return 0;
+            }
+            if (glm_interactive) {
+                printf("\n[GLM5] Interactive multi-turn chat ready (type 'reset' to clear context, 'exit' to quit).\n");
+                std::mt19937 rng((unsigned int)std::chrono::steady_clock::now().time_since_epoch().count());
+                std::vector<yogo::ChatMessage> hist;
+                std::vector<int> live_tokens;
+                bool sieve_carved = false;
+                std::string line;
+                while (true) {
+                    printf("\nYou> ");
+                    fflush(stdout);
+                    if (!std::getline(std::cin, line) || line == "exit" || line == "quit") break;
+                    if (line.empty()) continue;
+                    if (line == "reset" || line == "/reset" || line == "clear") {
+                        hist.clear(); live_tokens.clear(); sieve_carved = false;
+                        glm.reset_state();
+                        printf("[GLM5] Context cleared.\n");
+                        continue;
+                    }
+                    hist.push_back({"user", line});
+                    bool in_think = false;
+                    auto pids = glm.encode_glm5_messages(hist, effort, in_think);
+                    size_t start_pos = 0;
+                    bool hit_live = (!live_tokens.empty() && live_tokens.size() < pids.size() &&
+                                     std::equal(live_tokens.begin(), live_tokens.end(), pids.begin()));
+                    if (hit_live) {
+                        start_pos = live_tokens.size();
+                    } else {
+                        glm.reset_state();
+                        live_tokens.clear();
+                        sieve_carved = false;
+                    }
+                    bool do_sieve = (glm.enable_sieve && !sieve_carved);
+                    if (do_sieve) { glm.reset_sieve(); glm.sieve_recording = true; }
+                    glm.stats = {};
+                    auto tp0 = std::chrono::steady_clock::now();
+                    for (size_t i = start_pos; i < pids.size(); ++i) {
+                        glm.forward_token(pids[i], (int)i, 0.0f, (i + 1 == pids.size()));
+                    }
+                    live_tokens = pids;
+                    glm.sieve_recording = false;
+                    if (do_sieve) { glm.apply_prompt_sieve(glm_sieve_max_nvme); sieve_carved = true; }
+                    double ttft_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+                    printf("GLM5> "); fflush(stdout);
+
+                    std::vector<int> recent;
+                    recent.reserve(64);
+                    int next_tok = glm.sample_top32(glm_temp, 0.95f, recent, rng, glm_temp > 0.0f ? 1.05f : 1.0f);
+                    glm.stats = {};
+                    int cur_pos = (int)pids.size();
+                    std::string reply;
+                    auto td0 = std::chrono::steady_clock::now();
+                    int gen = 0;
+                    for (int g = 0; g < n_gen && cur_pos < gopt.max_ctx - 1; ++g) {
+                        if (next_tok == glm.model.cfg.eos_id || next_tok == 154820 || next_tok == 154827) break;
+                        if (next_tok == 154841) { in_think = true; printf("<think>"); }
+                        else if (next_tok == 154842) { in_think = false; printf("</think>\n"); }
+                        else {
+                            std::string piece = glm.tok.decode_token(next_tok);
+                            printf("%s", piece.c_str());
+                            if (!in_think) reply += piece;
+                        }
+                        fflush(stdout);
+                        gen++;
+                        recent.push_back(next_tok);
+                        if (recent.size() > 64) recent.erase(recent.begin());
+                        glm.forward_token(next_tok, cur_pos++, 0.0f, true);
+                        live_tokens.push_back(next_tok);
+                        next_tok = glm.sample_top32(glm_temp, 0.95f, recent, rng, glm_temp > 0.0f ? 1.05f : 1.0f);
+                    }
+                    double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
+                    hist.push_back({"assistant", reply});
+                    printf("\n[%d tok | %.2f tok/s | TTFT %.2fs]\n", gen, gen / std::max(0.001, dec_s), ttft_s);
+                }
+            } else {
+                run_one(prompt, n_gen);
+            }
+            return 0;
+        }
         if (probe.cfg.arch == "qwen3moe" || probe.cfg.arch == "olmoe") {
             yogo::TransformerMoEEngine moe;
             auto t0 = std::chrono::steady_clock::now();

@@ -1,0 +1,178 @@
+{
+  "tag": "Fast-Sieve-rdte0.10",
+  "total_ok": 11,
+  "total_n": 16,
+  "math_ok": 5,
+  "code_ok": 5,
+  "qa_ok": 1,
+  "avg_tok_s": 15.5582385643716,
+  "avg_ttft_s": 5.287479487499695,
+  "results": [
+    {
+      "task": "M1_bat_ball",
+      "cat": "math",
+      "pass": true,
+      "content": "The ball costs $0.05.",
+      "think": "Classic trick: bat = ball + 1.00, total = 1.10, so ball + (ball+1.00) = 1.10 \u2192 2*ball = 0.10 \u2192 ball = 0.05.",
+      "ntok": 60,
+      "ttft_s": 7.947159600000305,
+      "tok_s": 18.591997074851626
+    },
+    {
+      "task": "M2_arith",
+      "cat": "math",
+      "pass": true,
+      "content": "Let me calculate this step by step.\n- **Step 1 \u2014 Multiplication:** 37 \u00d7 24 = 888.\n- **Step 2 \u2014 Addition:** 888 + 15 = 903.\n- **Final result:** 903.\n\nAnswer: 903.",
+      "think": "The user asks to compute 37 * 24 + 15, then give the final integer. They want a careful step-by-step calculation, ending with the final integer after the word \"Answer\". So I should show reasoning, then the exact number, and mention the final answer.\n\nLet me do the math: 37 \u00d7 24 = 888. Then 888 + 15 = 903. So the result is 903.\n\nI'll structure it as: first explain the multiplication, then the addition, then state the final value. Since they specified the format with \"Answer\" ending, I'll include a short reasoning block and then the final number. The final answer should be 903, derived from 888 + 15 = 903.\n\nLet me put the reasoning in a brief block, with the final answer being the last part. I could use bullet points or short paragraphs, but the format requires the reasoning to end with \"Answer\" and then the number. So I'll write:\n\n37 \u00d7 24 = 888 (multiplication step, result 888)\n888 + 15 = 903 (addition step, result 903)\nAnswer: 903\n\nThat's the final integer. I'll keep it compact, no extra explanation after the answer.",
+      "ntok": 325,
+      "ttft_s": 2.8273097000001144,
+      "tok_s": 19.08209285442621
+    },
+    {
+      "task": "M3_gsm_eggs",
+      "cat": "math",
+      "pass": false,
+      "content": "Janet starts with 16 eggs per day.\n- Breakfast: 3 eaten \u2192 13 left\n- Muffins: 4 used \u2192 9 left\n- Sold at farmers' market: 9 eggs \u00d7 $2 = **$14**\n\nShe makes **$14** every day at the farmers' market.",
+      "think": "16 - 3 - 4 = 7 eggs sold, $2 each = $14.",
+      "ntok": 86,
+      "ttft_s": 7.459350900000572,
+      "tok_s": 19.35552580906563
+    },
+    {
+      "task": "M4_gsm_robe",
+      "cat": "math",
+      "pass": true,
+      "content": "The robe takes 2 bolts of blue fiber and half that much white fiber, which is 1 bolt. Adding them together: 2 + 1 = 3 bolts in total.\n\n**Final number: 3**",
+      "think": "2 bolts blue, half that much white = 1 bolt. Total = 2 + 1 = 3.",
+      "ntok": 69,
+      "ttft_s": 3.1241157000004023,
+      "tok_s": 19.4657245406535
+    },
+    {
+      "task": "M5_gsm_sprint",
+      "cat": "math",
+      "pass": true,
+      "content": "James runs 3 sprints at a time, and he does this 3 times a week, so he runs 3 \u00d7 3 = 9 sprints per week. Each sprint is 60 meters, so his total weekly distance is 9 \u00d7 60 = **540** meters.",
+      "think": "3 sprints \u00d7 3 times = 9 sprints per week, each 60 meters \u2192 9 \u00d7 60 = 540 meters per week.",
+      "ntok": 94,
+      "ttft_s": 3.1759105999990425,
+      "tok_s": 19.77523010636612
+    },
+    {
+      "task": "M6_gsm_download",
+      "cat": "math",
+      "pass": true,
+      "content": "It takes 160 minutes.",
+      "think": "Original: 200 GB at 2 GB/min = 100 minutes total normally. 40% of way through (80 GB) restart happens, taking 20 minutes, then restart download from beginning (0 GB), so she downloads 80 GB + 200 GB = 280 GB total at 2 GB/min = 140 min + 20 min restart = 160 minutes total.",
+      "ntok": 85,
+      "ttft_s": 6.461355199999161,
+      "tok_s": 18.433561086843568
+    },
+    {
+      "task": "C1_binary_search",
+      "cat": "code",
+      "pass": true,
+      "err": "",
+      "content": "```python\ndef binary_search(nums, target):\n    left, right = 0, len(nums) - 1\n    while left <= right:\n        mid = (left + right) // 2\n        if nums[mid] == target:\n            return mid\n        elif nums[mid] < target:\n            left = mid + 1\n        else:\n            right = mid - 1\n    return -1\n```",
+      "think": "",
+      "ntok": 88,
+      "ttft_s": 4.978951799999777,
+      "tok_s": 12.331891272799018
+    },
+    {
+      "task": "C2_valid_parens",
+      "cat": "code",
+      "pass": true,
+      "err": "",
+      "content": "```python\ndef is_valid_parens(s):\n    pairs = {'(': ')', '[': ']', '{': '}', '(': ')'}\n    stack = []\n    for c in s:\n        if c in '([{':\n            stack.append(c)\n        elif c in ')]}' or c == ')' or c == ']' or c == '}':\n            if not stack or pairs[stack.pop()] != c:\n                return False\n    return not stack\n```\n\nWait \u2014 that's wrong. Let me redo it properly.\n\n```python\ndef is_valid_parens(s):\n    pairs = {'(': ')', '[': ']', '{': '}', '(': ')'}\n    stack = []\n    for c in s:\n        if c in '([{':\n            stack.append(c)\n        elif c in ')]}' or c == ')' or c == ']' or c == '}':\n            if not stack or pairs[stack.pop()] != c:\n                return False\n    return not stack\n```\n\nThat's the same wrong code. Let me fix it properly.\n\n```python\ndef is_valid_parens(s):\n    pairs = {'(': ')', '[': ']', '{': '}', '(': ')'}\n    stack = []\n    for c in s:\n        if c in '([{':\n            stack.append(c)\n        elif c in ')]}' or c",
+      "think": "",
+      "ntok": 280,
+      "ttft_s": 6.8165712999998505,
+      "tok_s": 11.465994797591812
+    },
+    {
+      "task": "C3_merge_intervals",
+      "cat": "code",
+      "pass": true,
+      "err": "",
+      "content": "```python\ndef merge_intervals(intervals):\n    intervals.sort(key=lambda i: (i[0], -i[1]))\n    merged = []\n    for start, end in intervals:\n        if merged and start <= merged[-1][1]:\n            merged[-1][1] = max(merged[-1][1], end)\n        else:\n            merged.append([start, end])\n    return merged\n```",
+      "think": "",
+      "ntok": 84,
+      "ttft_s": 5.888651499999469,
+      "tok_s": 13.3345556676024
+    },
+    {
+      "task": "C4_two_sum",
+      "cat": "code",
+      "pass": false,
+      "err": "SyntaxError: invalid syntax (<string>, line 7)",
+      "content": "<code-block>\ndef two_sum(nums, target):\n    seen = {}\n    for i, num in enumerate(nums):\n        if target - num in seen:\n            return [seen[target - num], i]\n        seen[num] = i\n</code-block>",
+      "think": "",
+      "ntok": 53,
+      "ttft_s": 6.467008199999327,
+      "tok_s": 11.382704834782755
+    },
+    {
+      "task": "C5_is_palindrome",
+      "cat": "code",
+      "pass": true,
+      "err": "",
+      "content": "```python\ndef is_alnum_palindrome(s):\n    alnum = ''.join(c.lower() for c in s if c.isalnum())\n    return alnum == alnum[::-1]\n```",
+      "think": "",
+      "ntok": 40,
+      "ttft_s": 6.335096799999519,
+      "tok_s": 9.491136962753417
+    },
+    {
+      "task": "C6_lru_cache_or_fib",
+      "cat": "code",
+      "pass": true,
+      "err": "",
+      "content": "```python\ndef longest_unique_substring(s):\n    seen = {}\n    start = 0\n    best = 0\n    for i, ch in enumerate(s):\n        if ch in seen and seen[ch] >= start:\n            start = seen[ch] + 1\n        seen[ch] = i\n        best = max(best, i - start + 1)\n    return best\n```",
+      "think": "",
+      "ntok": 82,
+      "ttft_s": 4.794140799998786,
+      "tok_s": 12.581226006103725
+    },
+    {
+      "task": "Q1_uaf",
+      "cat": "qa",
+      "pass": false,
+      "content": "# Use-After-Free Vulnerability in C\n\n## What a Use-After-Free Vulnerability Is\n\nA **use-after-free (UAF)** vulnerability occurs when memory is deallocated via `free()` or equivalent, but the program subsequently accesses (reads, writes, or uses) the memory that the pointer still references \u2014 and the pointer itself may be used to update that memory region before or after it is freed.\n\nTypical consequences in a heap-based allocator:\n\n- **Freshly freed memory regions**: When memory is deallocated, chunks are placed into bins (fastbin, small, large, unsorted, etc.). A freed chunk that lands in an unsorted bin (or is the last remaining chunk in a small/bin-sized area before another allocation) may be reused immediately \u2014 often merged with the top chunk into an arena, making it \"freshly\" available again. If a user writes to memory after freeing it, then allocates again from the same region (the freed chunk), the new allocation references the same memory. This creates a **use-after-free-like condition**: the program writes to the newly allocated (from the previously freed, now reused) region, which is essentially the same as writing to the freed region itself. Because the chunks are managed in bins, this can be exploited to corrupt unsorted-bin-related chunks \u2014 especially with meta-data from small or legacy wide mem-flags, per bin and per relevant bit-flanking, and using various box types (extant, ext-tiny, ext-tiny-global, ext-large, ext-large-lp, ext-large-lp-sub, ext-large-lp-super, ext-large-lp-super-tbs, ext-large-lp-super-tb-small, ext-large-lp-super-tb-small-virt, ext-large-lp-super-tb-small-ext, ext-large-lp-super-tb-small-ext-small-cole, ext-large-lp-super-tb-small-ext-small-cole-ff, ext-large-lp-super-tb-small-ext-small-cole-ff-le, ext",
+      "think": "",
+      "ntok": 420,
+      "ttft_s": 4.927289799999926,
+      "tok_s": 15.419154290224997
+    },
+    {
+      "task": "Q2_syn_cookie",
+      "cat": "qa",
+      "pass": false,
+      "content": "# TCP 3-Way Handshake and SYN Cookies\n\n## The TCP 3-Way Handshake\n\nTCP connections are established through a three-way handshake, which synchronizes connection state parameters (like sequence numbers) between the two endpoints before data exchange begins.\n\n**The three steps:**\n\n1. **SYN (Step 1)** \u2014 The client initiates the connection by sending a SYN packet with a randomly chosen initial sequence number (ISN), often denoted as ISN(c). It also includes optional TCP-related maxes in a single, bit-wise encoding (generally, the \"TCP/TCP\" option field, abbreviated \"TCP-WS\", \"Poly-2-1\", \"Poly-2-2\", \"Poly-2-3\", \"Poly-2-4\", \"Poly-2-5\", \"Poly-2-6\", \"Poly-2-7\", \"Poly-2-8\", \"WS+O*2\", \"WS+O*3\", \"WS+O*4\", \"WS+O*5\", \"WS+O*6\", \"WS+O*7\", \"WS+O*8\", \"WS+O*L\", \"WS+O*S\", \"WS+O*R\", \"WS+O*C\", \"WS+O*D\", \"WS+O*P\", \"WS+O*V\", \"WS+O*j\", \"WS+O*jD\", \"WS+O*jU\", \"WS+O*jX\", \"WS+O*jY\", \"WS+O*jZ\", \"WS+O*jW\", \"WS+O*jK\", \"WS+O*jF\", \"WS+O*jG\", \"WS+O*jP\", \"WS+O*jQ\", \"WS+O*jA\", \"WS+O*jB\", \"WS+O*jC\", \"WS+O*jT\", \"WS+O*jS\", \"WS+O*jR\", \"WS+O*jU\", \"WS+O*jV",
+      "think": "",
+      "ntok": 420,
+      "ttft_s": 4.114910399999644,
+      "tok_s": 16.704891435626347
+    },
+    {
+      "task": "Q3_sqli",
+      "cat": "qa",
+      "pass": false,
+      "content": "# Parameterized Queries vs. String Concatenation\n\n## The Core Difference\n\n**String concatenation** builds SQL by inserting user input directly into the SQL text, letting the database interpret that input as SQL code (structure/keywords).\n\n**Parameterized queries** send user input to the database as pure *data* (values), never as SQL code, so the database always treats it as a value \u2014 even if it contains SQL-like syntax.\n\n## Why Concatenation Is Vulnerable\n\nConsider a login query built by concatenation:\n\n```sql\nSELECT * FROM users WHERE username = '\" + userInput + \"';\";\n```\n\nIf the attacker inputs `alice` (legitimate), the query becomes:\n\n```sql\nSELECT * FROM users WHERE username = 'alice';\n```\n\u2014 normal, expected behavior.\n\nBut if the attacker inputs `' OR '1' = 1 --` , the query becomes:\n\n```sql\nSELECT * FROM users WHERE username = '' OR '1' = 1 -- ;\n```\n\nThe attacker's input is **interpreted as SQL code**, not just a value. The `--` becomes a comment, so the rest of the SQL is ignored. The attacker changes the meaning of the query \u2014 they can bypass authentication (returning rows instead of zero rows) or even cause the DB to execute completely different commands (e.g., a second query appended via concatenation, or a stacked query with `;`).\n\n## Why Parameterization Prevents This\n\nWith a prepared statement, the SQL text (with placeholders like `?` or named parameters like `:name`) is sent to the database **first**, separately from the client-side input. The DB compiles/analyzes the SQL structure and knows exactly which parts are SQL code and which placeholders correspond to which SQL syntax positions \u2014 e.g., in this query, only `:param1` (the value for `username`) and `:param2` (the value for `password`) can be *data*, while everything else (table/column names, operators, literals) is fixed SQL code.\n\nThen",
+      "think": "",
+      "ntok": 420,
+      "ttft_s": 4.737339899998915,
+      "tok_s": 14.426259667074557
+    },
+    {
+      "task": "Q4_aslr",
+      "cat": "qa",
+      "pass": true,
+      "content": "ASLR randomizes memory layout (stack, libraries, heap) so addresses are unpredictable; DEP/NX marks stack memory non-executable, preventing code execution there. Together they force attackers to either guess exact addresses (defeated by ASLR's entropy) or return-to-library/ROP-style techniques using predictable code regions \u2014 making classic \"jump into stack payload\" exploits unreliable.ASLR and DEP/NX complement each other because both are aimed at forcing the attacker away from the \"classic\" deterministic exploitation path of a stack-based overflow (which is to jump into an all-inclusive, immutable CPU/OS-provided memory structure that is always at the same location, and whose contents are predictable and therefore exploitable by hardcoded absolute addresses, and which is additionally always writable, executable, and contains the code that the stack would otherwise contain if it were to be exploited by the classic method).\n\nASLR randomizes the layout of memory regions (stack, heap, libraries) so their addresses are unpredictable \u2014 defeating hardcoded absolute address exploits that rely on deterministic locations. DEP/NX makes the stack (and other data regions) non-executable, so the classic \"jump into the stack payload\" technique fails because code cannot be executed there.\n\nTogether they force attackers to either guess exact addresses (which is defeated by ASLR's entropy, since guessing a single address is unreliable and often fatal in probability terms \u2014 the process will most likely end up crashing instead of succeeding) or to use predictable memory regions such as the binary's own image or libraries at known locations, which are inherently non-randomized and therefore deterministic. However, these regions must remain executable and contain suitable code (or be filled with reasonable address/position-independent code), so attackers can rely on them \u2014 but they must also be able to reliably anticipate where those addresses will appear in memory at process startup or dynamically allocate them, and often use techniques like leaks, brute-force side effects, or ROP-style approaches to achieve this.",
+      "think": "",
+      "ntok": 397,
+      "ttft_s": 4.5445096000003105,
+      "tok_s": 17.08987062317992
+    }
+  ]
+}

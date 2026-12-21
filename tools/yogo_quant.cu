@@ -202,7 +202,9 @@ __global__ void e8_encode_pack_kernel(
     half*        __restrict__ out_s,   // [n_groups]
     double*    __restrict__ out_stats, // [3] = {sum_dot, sum_ref2, sum_hat2} or nullptr
     int n_groups,
-    float radius
+    float radius,
+    int scale_mode, // 0=ls (dot/den), 1=unbiased (rr/dot, safe cap 1.35*ls), 2=mult*ls
+    float scale_mult
 ) {
     __shared__ uint64_t s_lut[512];
     __shared__ uint16_t s_q2[512];
@@ -262,9 +264,11 @@ __global__ void e8_encode_pack_kernel(
         }
     }
 
-    // Reconstruct exact integer vector & fit closed-form least-squares FP16 scale per 256 weights
+    // Reconstruct exact integer vector & fit FP16 scale per 256 weights.
+    // Default scale_mode=1 (unbiased projection scale: s = ||w||^2 / (w . q)) eliminates
+    // least-squares shrinkage bias (cos^2 * W) across deep SwiGLU MoE layers.
     uint64_t pat = s_lut[best_code];
-    float top = 0.0f, den = 0.0f;
+    float top = 0.0f, den = 0.0f, ww = 0.0f;
     float qf[8];
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -273,10 +277,16 @@ __global__ void e8_encode_pack_kernel(
         qf[j] = qv;
         top += qv * r[j];
         den += qv * qv;
+        ww  += r[j] * r[j];
     }
     float g_top = warp_sum32(top);
     float g_den = warp_sum32(den);
-    half sc_h = __float2half(g_top / fmaxf(g_den, 1e-12f));
+    float g_ww  = warp_sum32(ww);
+    float s_ls  = g_top / fmaxf(g_den, 1e-12f);
+    float s_val = s_ls;
+    if (scale_mode == 1)      s_val = (g_top > 1e-12f) ? fminf(g_ww / g_top, 1.35f * s_ls) : s_ls;
+    else if (scale_mode == 2) s_val = scale_mult * s_ls;
+    half sc_h = __float2half(s_val);
     float sc = __half2float(sc_h);
 
     // Pack 16-bit codeword: bits [0..8] = pattern_id, bits [9..15] = free signs s0..s6 (1=neg)
@@ -447,7 +457,10 @@ static void init_e8_constants() {
 
 int main(int argc, char** argv) {
     std::string gguf_path, out_path, ggml_dll, model_name, arch_override;
+    std::string scale_name = "unbiased";
     float alpha = 2.25f;
+    float scale_mult = 1.0f;
+    int scale_mode = 1; // 1 = unbiased default (||w||^2 / (w . q))
     int device = 0;
     bool skip_nextn = false;
     bool check_cos = true;
@@ -459,13 +472,22 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) model_name = argv[++i];
         else if (strcmp(argv[i], "--arch") == 0 && i + 1 < argc) arch_override = argv[++i];
         else if (strcmp(argv[i], "--alpha") == 0 && i + 1 < argc) alpha = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
+            scale_name = argv[++i];
+            if (scale_name == "ls") scale_mode = 0;
+            else if (scale_name == "unbiased") scale_mode = 1;
+            else { scale_mode = 2; scale_mult = (float)atof(scale_name.c_str()); }
+        }
+        else if (strcmp(argv[i], "--scale-mult") == 0 && i + 1 < argc) {
+            scale_mode = 2; scale_mult = (float)atof(argv[++i]); scale_name = "mult";
+        }
         else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) device = atoi(argv[++i]);
         else if (strcmp(argv[i], "--skip-nextn") == 0) skip_nextn = true;
         else if (strcmp(argv[i], "--no-cos") == 0) check_cos = false;
     }
 
     if (gguf_path.empty() || out_path.empty()) {
-        printf("Usage: yogo-quant.exe --gguf <model.gguf> --out <model.yogo> [--alpha 2.25] [--ggml-dll path] [--skip-nextn] [--device 0]\n");
+        printf("Usage: yogo-quant.exe --gguf <model.gguf> --out <model.yogo> [--alpha 2.25] [--scale unbiased|ls|<mult>] [--ggml-dll path] [--skip-nextn] [--device 0]\n");
         return 1;
     }
     if (!std::isfinite(alpha) || alpha <= 0.0f) {
@@ -496,8 +518,8 @@ int main(int argc, char** argv) {
         total_params += e * t.dims[2];
         if ((size_t)e > max_exp_elems) max_exp_elems = (size_t)e;
     }
-    printf("[yogo-quant] GPU %d: %s | Arch: %s | Tensors: %zu | Expert params: %.2fB | alpha=%.3f\n",
-           device, prop.name, arch.c_str(), exps.size(), total_params / 1e9, alpha);
+    printf("[yogo-quant] GPU %d: %s | Arch: %s | Tensors: %zu | Expert params: %.2fB | alpha=%.3f | scale=%s\n",
+           device, prop.name, arch.c_str(), exps.size(), total_params / 1e9, alpha, scale_name.c_str());
 
     // Build JSON metadata
     time_t now = time(nullptr);
@@ -510,6 +532,7 @@ int main(int argc, char** argv) {
        << "  \"bpw\": 2.0625,\n"
        << "  \"group_size\": 256,\n"
        << "  \"e8_search_alpha\": " << alpha << ",\n"
+       << "  \"scale_mode\": \"" << scale_name << "\",\n"
        << "  \"codebook\": \"E8-halfint-512x128\",\n"
        << "  \"model_name\": \"" << name << "\",\n"
        << "  \"architecture\": \"" << arch << "\",\n"
@@ -606,7 +629,7 @@ int main(int argc, char** argv) {
             CUDA_CHECK(cudaMemcpy(d_w, h_f32.data(), tot_el * sizeof(float), cudaMemcpyHostToDevice));
             fwht_blocks_kernel<<<n_fwht_blks, 256, blk_n * sizeof(float)>>>(d_w, blk_n);
             e8_encode_pack_kernel<<<(n_groups + 3) / 4, 128>>>(
-                d_w, d_q16, d_s, check_cos ? d_stats : nullptr, n_groups, alpha);
+                d_w, d_q16, d_s, check_cos ? d_stats : nullptr, n_groups, alpha, scale_mode, scale_mult);
             CUDA_CHECK(cudaGetLastError());
 
             size_t q_off = (size_t)e0 * (exp_elems / 8);
