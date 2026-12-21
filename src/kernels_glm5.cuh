@@ -1114,6 +1114,7 @@ __global__ void glm5_e12_gemv_ptrs_kernel(
             uint32_t b0 = sg[lane * 3 + 0];
             uint32_t b1 = sg[lane * 3 + 1];
             uint32_t b2 = sg[lane * 3 + 2];
+            __syncwarp();
             uint32_t c0 = b0 | ((b1 & 0xFu) << 8);
             uint32_t c1 = (b1 >> 4) | (b2 << 4);
             uint64_t w0 = __ldg(&e12_lut[c0]);
