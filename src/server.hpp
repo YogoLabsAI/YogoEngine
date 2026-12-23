@@ -2,12 +2,41 @@
 // YogoEngine — Zero-Dependency Winsock2 OpenAI-Compatible Streaming HTTP Server & Built-in Chat UI
 // Copyright (c) 2026 Yogo Labs (MIT License)
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
+#ifdef _WIN32
+  #ifndef WIN32_LEAN_AND_MEAN
+  #define WIN32_LEAN_AND_MEAN
+  #endif
+  #include <winsock2.h>
+  #include <ws2tcpip.h>
+  #pragma comment(lib, "ws2_32.lib")
+  using YogoSocket = SOCKET;
+  static constexpr YogoSocket YOGO_INVALID_SOCK = INVALID_SOCKET;
+  static constexpr int YOGO_SOCK_ERR = SOCKET_ERROR;
+  inline void yogo_close_sock(YogoSocket s) { closesocket(s); }
+  inline int  yogo_sock_errno() { return WSAGetLastError(); }
+  inline void yogo_set_rcv_timeout(YogoSocket s, int ms) {
+      DWORD to = (DWORD)ms;
+      setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof(to));
+  }
+#else
+  #include <arpa/inet.h>
+  #include <cerrno>
+  #include <netinet/in.h>
+  #include <sys/socket.h>
+  #include <sys/time.h>
+  #include <unistd.h>
+  using YogoSocket = int;
+  static constexpr YogoSocket YOGO_INVALID_SOCK = -1;
+  static constexpr int YOGO_SOCK_ERR = -1;
+  inline void yogo_close_sock(YogoSocket s) { ::close(s); }
+  inline int  yogo_sock_errno() { return errno; }
+  inline void yogo_set_rcv_timeout(YogoSocket s, int ms) {
+      struct timeval tv{};
+      tv.tv_sec = ms / 1000;
+      tv.tv_usec = (ms % 1000) * 1000;
+      setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  }
 #endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#pragma comment(lib, "ws2_32.lib")
 
 #include "tokenizer.hpp"
 #include <chrono>
@@ -26,7 +55,7 @@ struct ChatRequest {
     std::string reasoning_effort = "low";
     float temperature = 0.6f;
     float top_p = 0.95f;
-    int max_tokens = 1024;
+    int max_tokens = 4096;
     bool stream = false; // OpenAI default is false when omitted!
 };
 
@@ -298,7 +327,7 @@ inline const char* YOGO_CHAT_HTML = R"HTML(<!DOCTYPE html>
       <select id="effort"><option value="none">Off (Instant)</option><option value="low" selected>Low (Fast)</option><option value="medium">Medium</option><option value="high">High</option></select>
     </label>
     <label>Temp: <input id="temp" type="number" step="0.1" min="0" max="1.5" value="0.6" style="width:58px"></label>
-    <label>MaxTok: <input id="maxtok" type="number" step="128" min="64" max="4096" value="1024" style="width:72px"></label>
+    <label>MaxTok: <input id="maxtok" type="number" step="256" min="64" max="16384" value="4096" style="width:76px"></label>
     <button class="sec" onclick="clearChat()">Clear</button>
   </div>
 </header>
@@ -420,8 +449,9 @@ function renderMarkdown(txt) {
         continue;
       }
 
-      // Paragraph
-      let para = [];
+      // Paragraph (always consume at least 1 line so incomplete streaming tables/headers never infinite-loop!)
+      let para = [inlineMd(lines[i])];
+      i++;
       while (i < lines.length && lines[i].trim() && !lines[i].trim().startsWith('|') && !/^#{1,4}\s/.test(lines[i].trim()) && !/^\s*[-*+]\s+/.test(lines[i]) && !/^\s*\d+\.\s+/.test(lines[i]) && !lines[i].trim().startsWith('>')) {
         para.push(inlineMd(lines[i]));
         i++;
@@ -527,17 +557,17 @@ async function send() {
 </body>
 </html>)HTML";
 
-inline bool send_all(SOCKET s, const char* data, size_t len) {
+inline bool send_all(YogoSocket s, const char* data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
-        int r = send(s, data + sent, (int)(len - sent), 0);
+        int r = (int)send(s, data + sent, (int)(len - sent), 0);
         if (r <= 0) return false;
         sent += (size_t)r;
     }
     return true;
 }
 
-inline bool send_str(SOCKET s, const std::string& str) {
+inline bool send_str(YogoSocket s, const std::string& str) {
     return send_all(s, str.data(), str.size());
 }
 
@@ -586,22 +616,28 @@ inline void run_http_server(int port, GenerateFn gen_fn, const std::string& api_
                             const std::string& model_id = "nemochonk-nano-95b-e8",
                             const std::string& model_badge = "NemoChonk-Nano-95B &middot; E8-16bit",
                             const std::string& model_title = "NemoChonk-Nano-95B") {
+#ifdef _WIN32
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         fprintf(stderr, "[YogoServer] WSAStartup failed\n");
         return;
     }
-    SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#endif
+    YogoSocket srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     int opt = 1;
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = bind_all ? htonl(INADDR_ANY) : htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons((u_short)port);
-    if (bind(srv, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) {
-        fprintf(stderr, "[YogoServer] bind(:%d) failed (err=%d)\n", port, WSAGetLastError());
-        closesocket(srv); WSACleanup(); return;
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(srv, (sockaddr*)&addr, sizeof(addr)) == YOGO_SOCK_ERR) {
+        fprintf(stderr, "[YogoServer] bind(:%d) failed (err=%d)\n", port, yogo_sock_errno());
+        yogo_close_sock(srv);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return;
     }
     listen(srv, 16);
     printf("\n====================================================================\n");
@@ -613,10 +649,9 @@ inline void run_http_server(int port, GenerateFn gen_fn, const std::string& api_
     fflush(stdout);
 
     while (true) {
-        SOCKET cli = accept(srv, nullptr, nullptr);
-        if (cli == INVALID_SOCKET) continue;
-        DWORD rcv_to = 5000;
-        setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rcv_to, sizeof(rcv_to));
+        YogoSocket cli = accept(srv, nullptr, nullptr);
+        if (cli == YOGO_INVALID_SOCK) continue;
+        yogo_set_rcv_timeout(cli, 5000);
 
         // Read HTTP headers + body
         std::string raw;
@@ -785,7 +820,7 @@ inline void run_http_server(int port, GenerateFn gen_fn, const std::string& api_
         } else {
             send_str(cli, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
         }
-        closesocket(cli);
+        yogo_close_sock(cli);
     }
 }
 

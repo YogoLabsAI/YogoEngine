@@ -8,5 +8,10 @@ build/
 *.yhbp
 *.yogo
 *.e12
+*.g24
+*.pg24
+*.bin
+*.egg-info/
+chat_*.bat
 __pycache__/
 *.pyc

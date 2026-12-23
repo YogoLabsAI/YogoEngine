@@ -2,13 +2,7 @@
 // YogoEngine — Standalone Multi-Shard GGUF v3 + YogoLattice E8-16bit Loader (Zero external deps!)
 // Copyright (c) 2026 Yogo Labs (MIT License)
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "yogo_platform.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -63,11 +57,15 @@ struct Mistral5Config {
     float rope_freq_base = 1000000.0f;
     float relu_sqr_clamp = 16.0f;
 
-    // GDP-SSM
+    // GDP-SSM / Gated DeltaNet (Qwen3.5-MoE)
     int ssm_d_conv = 4;
     int ssm_d_inner = 1536;
     int ssm_d_state = 128;
     int ssm_h = 24;
+    int ssm_n_group = 16;
+    int ssm_dt_rank = 64;
+    int full_attn_interval = 4;
+    int rope_dims = 64;
     int gdp_p = 3;
 
     // MoE
@@ -137,7 +135,9 @@ struct GGUFModel {
             case 10:        return (n / 256) * 84; // Q2_K
             case 11:        return (n / 256) * 110;// Q3_K
             case GGML_Q4_K: return (n / 256) * 144;
+            case 13:        return (n / 256) * 176;// Q5_K
             case GGML_Q6_K: return (n / 256) * 210;
+            case 39:        return (n / 32)  * 17; // MXFP4
             default:        return 0;
         }
     }
@@ -373,6 +373,20 @@ struct GGUFModel {
                     fread(&cfg.kda_gate_lower_bound, 4, 1, f);
                 } else if (si == 0 && ends_with(".ssm.conv_kernel") && vt == 4) {
                     uint32_t v = 0; fread(&v, 4, 1, f); cfg.ssm_d_conv = (int)v;
+                } else if (si == 0 && ends_with(".ssm.state_size") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.ssm_d_state = (int)v;
+                } else if (si == 0 && ends_with(".ssm.group_count") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.ssm_n_group = (int)v;
+                } else if (si == 0 && ends_with(".ssm.time_step_rank") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.ssm_dt_rank = (int)v;
+                } else if (si == 0 && ends_with(".ssm.inner_size") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.ssm_d_inner = (int)v;
+                } else if (si == 0 && ends_with(".full_attention_interval") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.full_attn_interval = (int)v;
+                } else if (si == 0 && ends_with(".rope.dimension_count") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.rope_dims = (int)v;
+                } else if (si == 0 && ends_with(".expert_shared_feed_forward_length") && vt == 4) {
+                    uint32_t v = 0; fread(&v, 4, 1, f); cfg.n_ff_shexp = (int)v;
                 } else if (si == 0 && ends_with(".attention.indexer.head_count") && vt == 4) {
                     uint32_t v = 0; fread(&v, 4, 1, f); cfg.idx_n_head = (int)v;
                 } else if (si == 0 && ends_with(".attention.indexer.key_length") && vt == 4) {
@@ -497,19 +511,10 @@ struct GGUFModel {
 
     bool load_e8_dir(const std::string& e8_path) {
         // Support BOTH single-file `.yogo` (YOGOLAT1) packs AND legacy `manifest.txt + plane0.yhbp` dirs!
-        DWORD attrs = GetFileAttributesA(e8_path.c_str());
-        bool is_file = (attrs != INVALID_FILE_ATTRIBUTES) && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+        bool is_file = yogo_is_regular_file(e8_path.c_str());
 
         if (is_file) {
-            HANDLE hf = CreateFileA(e8_path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-            if (hf == INVALID_HANDLE_VALUE) { fprintf(stderr, "[YogoEngine] Cannot open %s\n", e8_path.c_str()); return false; }
-            LARGE_INTEGER fsz{};
-            GetFileSizeEx(hf, &fsz);
-            mmap_e8_size = (size_t)fsz.QuadPart;
-            HANDLE hmap = CreateFileMappingA(hf, NULL, PAGE_READONLY, 0, 0, NULL);
-            mmap_e8 = (const uint8_t*)MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0);
-            CloseHandle(hmap);
-            CloseHandle(hf);
+            mmap_e8 = yogo_mmap_readonly(e8_path.c_str(), mmap_e8_size);
             if (!mmap_e8 || mmap_e8_size < 64) {
                 fprintf(stderr, "[YogoEngine] Invalid .yogo container: %s\n", e8_path.c_str());
                 return false;
@@ -583,15 +588,8 @@ struct GGUFModel {
             e8_manifest[nm] = e;
         }
         std::string p0 = e8_path + "/plane0.yhbp";
-        HANDLE hf = CreateFileA(p0.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (hf == INVALID_HANDLE_VALUE) { fprintf(stderr, "[YogoEngine] Cannot open %s\n", p0.c_str()); return false; }
-        LARGE_INTEGER fsz{};
-        GetFileSizeEx(hf, &fsz);
-        mmap_e8_size = (size_t)fsz.QuadPart;
-        HANDLE hmap = CreateFileMappingA(hf, NULL, PAGE_READONLY, 0, 0, NULL);
-        mmap_e8 = (const uint8_t*)MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0);
-        CloseHandle(hmap);
-        CloseHandle(hf);
+        mmap_e8 = yogo_mmap_readonly(p0.c_str(), mmap_e8_size);
+        if (!mmap_e8) { fprintf(stderr, "[YogoEngine] Cannot open %s\n", p0.c_str()); return false; }
         printf("[YogoEngine] Mapped YogoLattice E8-16bit: %zu MoE tensors | %.2f GiB\n",
                e8_manifest.size(), mmap_e8_size / (1024.0 * 1024.0 * 1024.0));
         return mmap_e8 != nullptr;

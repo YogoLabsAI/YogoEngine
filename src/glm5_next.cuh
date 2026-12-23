@@ -16,6 +16,10 @@
 
 #include "gguf.hpp"
 #include "cpu_e8_avx2.hpp"
+#include "yogo_g24.hpp"
+#include "kernels_g24.cuh"
+#include "yogo_pg24.hpp"
+#include "kernels_pg24.cuh"
 #include "kernels_glm5.cuh"
 #include "tokenizer.hpp"
 #include "yogo_tier_cache.cuh"
@@ -29,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <random>
@@ -56,7 +61,14 @@ struct Glm5Options {
     float cgte_tau = 0.0f; // >0 allocates KDA ckpt for live Confidence-Gated Tier Escalation
     std::string cold_e12_path; // Optional universal YOGOE12A (.e12) cold-tier RAM pack (0.00 GiB NVMe!)
     std::string mtp_e12_path;  // Optional YOGOE12A (.e12) pack for NextN/MTP experts (1.29 GiB RAM)
-    bool vram_e12 = false;     // Hybrid GPU 1 E8-16b + E8-12b sub-vault (2,584+ VRAM experts, <1s PCIe-only Sieve!)
+    bool vram_e12 = false;     // Hybrid GPU 0 + GPU 1 E8-16b + E8-12b sub-vaults (<1s PCIe-only Sieve!)
+    bool vram_all_e12 = false; // Unified 100% E8-12b VRAM across GPU 0 + GPU 1 (~3,500 experts, 0 format wall!)
+    bool use_g24 = false;      // Unified 100% 1.42-bpw Double-Hadamard Golay-24 (.g24) across VRAM + RAM (~3,663 VRAM experts!)
+    bool use_pg24 = false;     // Unified 100% Progressive 16:12:9 Pure-Golay-24 (.pg24) (0.50/1.00/1.50 bpw, zero j3!)
+    float pg24_tau2 = 0.0f;    // Cold RAM experts with w_frac < pg24_tau2 run at 2P (1.00 bpw, 0.156 ms/exp)
+    float pg24_tau1 = 0.0f;    // Cold RAM experts with w_frac < pg24_tau1 run at 1P (0.50 bpw, 0.073 ms/exp)
+    int async_sieve_cap = 0;   // >0: Online dual-GPU EMA VRAM promotion (max swaps/tok, 0 quality loss!)
+    bool dense_q4 = false;     // Repack heavy Q6_K/Q8_0 dense trunk matrices -> coalesced Q4_0 SoA (~3.9 GiB, -10 ms/tok!)
 };
 
 struct Glm5Mat {
@@ -64,10 +76,10 @@ struct Glm5Mat {
     uint4*   d_qh  = nullptr;   // for Q6_K SoA
     uint4*   d_sc6 = nullptr;   // for Q6_K SoA
     half*    d_d6  = nullptr;   // for Q6_K SoA
-    uint4*   d_q8  = nullptr;   // for Q8_0 SoA
-    half*    d_s8  = nullptr;   // for Q8_0 SoA
+    uint4*   d_q8  = nullptr;   // for Q8_0 SoA (kind=2) OR Q4_0 SoA (kind=3, 16B/32w)
+    half*    d_s8  = nullptr;   // for Q8_0 SoA (kind=2) OR Q4_0 SoA (kind=3, 2B/32w)
     int M = 0, K = 0;
-    int kind = 0; // 0=none, 1=Q6_K_SOA, 2=Q8_0_SOA
+    int kind = 0; // 0=none, 1=Q6_K_SOA, 2=Q8_0_SOA, 3=Q4_0_SOA
 };
 
 struct Glm5Layer {
@@ -120,7 +132,8 @@ struct Glm5Layer {
 
     // MoE router + shared expert (blk.3..44)
     float*  d_router = nullptr;     // [288 * 4096] F32
-    float*  d_exp_probs_b = nullptr;// [288] F32
+    float*  d_exp_probs_b = nullptr;// [288] F32 (exact unbiased model bias)
+    float*  d_exp_grav_b = nullptr; // [288] F32 (+delta on VRAM experts, 0 on RAM)
     Glm5Mat sh_gate, sh_up, sh_down;
 };
 
@@ -141,9 +154,11 @@ struct Glm5Stats {
     uint64_t skipped_corg = 0;
     uint64_t nvme_bytes = 0;
     uint64_t pcie_in_bytes = 0;
+    uint64_t online_swaps = 0;
     double dense_ms = 0.0;
     double moe_ms = 0.0;
     double nvme_ms = 0.0;
+    double swap_ms = 0.0;
     double total_ms = 0.0;
     double ttft_ms = 0.0;
 };
@@ -311,6 +326,8 @@ struct Glm5NextEngine {
     float*  dv_xn_batch = nullptr;                // [8 * D] on dev_vault
     float*  dv_y_batch = nullptr;                 // [8 * D] on dev_vault
     std::vector<int16_t> cpu_x16_b;    // [8 * D]
+    std::vector<int8_t>  cpu_x8_b;     // [8 * (GU_KPAD + 16)]
+    std::vector<int32_t> cpu_xsum_b;   // [8]
     std::vector<float>   cpu_xsc_b;    // [8]
     std::vector<float>   cpu_g_b, cpu_u_b, cpu_a_b, cpu_d_b;
     std::vector<int16_t> cpu_a16_b;
@@ -334,6 +351,13 @@ struct Glm5NextEngine {
     std::vector<int32_t> vault_e12_slot; // [L_moe * E], >= 0 if in GPU 1 E8-12b sub-vault
     std::vector<int> m_t1_e12_slots;
     std::vector<float> m_t1_e12_w;
+    uint8_t* d_dyn_e12_pool   = nullptr; // [dyn_e12_cap * E12SlotLayout::SLOT_BYTES] on dev_fast (GPU 0 E8-12b!)
+    uint64_t* df_e12_lut      = nullptr; // [4096] 32 KiB L1D-resident E8-12b LUT on dev_fast
+    int dyn_e12_cap = 0;
+    std::vector<int32_t> dyn_e12_slot;   // [L_moe * E], >= 0 if in GPU 0 E8-12b sub-vault
+    std::vector<int> m_t2_e12_slots;
+    std::vector<float> m_t2_e12_w;
+    size_t dense_vram_bytes = 0;
     uint8_t* d_dyn_pool   = nullptr; // [dyn_cap   * SLOT_BYTES] on dev_fast
     uint8_t* d_stage_pool = nullptr; // [8         * SLOT_BYTES] on dev_fast
 
@@ -378,11 +402,23 @@ struct Glm5NextEngine {
     float* d_y_vault_on_fast = nullptr;
     // CPU AVX2 in-place RAM expert execution state
     E8CpuTables e8_cpu;
+    std::unique_ptr<G24CpuTables> g24_cpu_ptr;
+    inline G24CpuTables& g24_cpu() { if (!g24_cpu_ptr) g24_cpu_ptr.reset(new G24CpuTables()); return *g24_cpu_ptr; }
+    G24GpuTables g24_fast, g24_vault;
+    inline size_t cold_slot_bytes() const {
+        if (opt.use_pg24) return PG24SlotLayout::SLOT_BYTES;
+        return opt.use_g24 ? G24SlotLayout::SLOT_BYTES : E12SlotLayout::SLOT_BYTES;
+    }
     float* h_y_cpu_ring = nullptr; // [PTR_RING * D] pinned host buffer (zero-sync race-free!)
     float* d_y_cpu_on_fast = nullptr;
     std::vector<float> cpu_fwht_tmp;
+    std::vector<float> cpu_g24_tmp_g, cpu_g24_tmp_u;
     std::vector<int16_t> cpu_x16;
+    std::vector<int8_t>  cpu_x8, cpu_a8;
+    std::vector<int32_t> cpu_a_sum;
+    int32_t cpu_x_sum = 0;
     std::vector<float> cpu_g, cpu_u, cpu_a_f32, cpu_d;
+    std::vector<float> cpu_pg24_tg, cpu_pg24_tu, cpu_pg24_ta, cpu_pg24_tr;
     std::vector<int16_t> cpu_a16;
     std::vector<float> cpu_a_sc;
 
@@ -442,6 +478,36 @@ struct Glm5NextEngine {
     float*   dv_d = nullptr;      // [8 * 4096]
     float*   dv_y = nullptr;      // [D]
 
+    // Deduplicated Batched P-G24 Scratch (allocated per GPU when need_spec && use_pg24, ~2.5 MiB/GPU)
+    struct PG24BatchScratch {
+        int8_t*  d_xi8 = nullptr;   // [8 * GU_KPAD]
+        float*   d_xsc = nullptr;   // [8]
+        int32_t* d_xsum = nullptr;  // [8]
+        int8_t*  d_ai8 = nullptr;   // [64 * DN_KPAD]
+        float*   d_asc = nullptr;   // [64]
+        int32_t* d_asum = nullptr;  // [64]
+        float*   d_g = nullptr;     // [64 * F_exp]
+        float*   d_u = nullptr;     // [64 * F_exp]
+        float*   d_d = nullptr;     // [64 * D]
+        PG24BatchMeta* d_meta = nullptr;
+        PG24BatchMeta* h_meta = nullptr;
+        void alloc(int F_exp, int D) {
+            if (d_meta) return;
+            YOGO_CUDA_CHECK(cudaMalloc(&d_xi8,  (size_t)8  * PG24SlotLayout::GU_KPAD));
+            YOGO_CUDA_CHECK(cudaMalloc(&d_xsc,  (size_t)8  * 4));
+            YOGO_CUDA_CHECK(cudaMalloc(&d_xsum, (size_t)8  * 4));
+            YOGO_CUDA_CHECK(cudaMalloc(&d_ai8,  (size_t)64 * PG24SlotLayout::DN_KPAD));
+            YOGO_CUDA_CHECK(cudaMalloc(&d_asc,  (size_t)64 * 4));
+            YOGO_CUDA_CHECK(cudaMalloc(&d_asum, (size_t)64 * 4));
+            YOGO_CUDA_CHECK(cudaMalloc(&d_g,    (size_t)64 * F_exp * 4));
+            YOGO_CUDA_CHECK(cudaMalloc(&d_u,    (size_t)64 * F_exp * 4));
+            YOGO_CUDA_CHECK(cudaMalloc(&d_d,    (size_t)64 * D * 4));
+            YOGO_CUDA_CHECK(cudaMalloc(&d_meta, sizeof(PG24BatchMeta)));
+            YOGO_CUDA_CHECK(cudaMallocHost(&h_meta, sizeof(PG24BatchMeta)));
+        }
+    };
+    PG24BatchScratch pg24_fast_b, pg24_vault_b;
+
     Glm5Stats stats;
 
     // ------------------------------------------------------------------------
@@ -466,10 +532,29 @@ struct Glm5NextEngine {
         float xscs[8] = {};
         int n_tok = 1;
         int K = 0, r0 = 0, r1 = 0;
+        const uint8_t* g24_hi = nullptr;
+        const int8_t*  g24_x8 = nullptr;
+        int32_t        g24_xsum = 0;
+        const int8_t*  g24_x8_ptrs[8] = {};
+        int32_t        g24_xsums[8] = {};
+        int g24_nq4 = 0;
+        int pg24_np = 3;
+        size_t pg24_psz = 0, pg24_sc_off = 0;
+        int mid_ml = 0, mid_slot = 0;
     };
     std::vector<ChunkJob> jobs;
-    std::atomic<int> job_cursor{0};
-    std::atomic<int> job_remain{0};
+    static constexpr int JOB_RING = 64;
+    struct JobBatch {
+        std::vector<ChunkJob> jobs;
+        int total = 0;
+        int gen = 0;
+        std::atomic<int> cursor{0};
+        std::atomic<int> remain{0};
+    };
+    struct alignas(64) WorkerSlot { std::atomic<int> gen{0}; };
+    JobBatch job_ring[JOB_RING];
+    std::unique_ptr<WorkerSlot[]> w_slot;
+    int n_pool_workers = 0;
     std::atomic<int> job_gen{0};
     std::atomic<bool> pool_stop{false};
     std::mutex pool_mtx;
@@ -526,9 +611,75 @@ struct Glm5NextEngine {
         cudaSetDevice(dev_fast);
     }
 
-    inline void launch_vault_hybrid_async(int n1_16, int n1_12) {
+    inline bool g24_clip_prod() const {
+        static const bool v = (std::getenv("GLM5_G24_CLIP_PROD") != nullptr) && (atoi(std::getenv("GLM5_G24_CLIP_PROD")) != 0);
+        return v;
+    }
+    inline void launch_vault_hybrid_async(int n1_16, int n1_12, int ml = 0) {
         int ntot = n1_16 + n1_12;
         if (ntot <= 0) return;
+        if (opt.use_pg24) {
+            cudaSetDevice(dev_vault);
+            YOGO_CUDA_CHECK(cudaMemcpyAsync(dv_xn, h_xn_pin, D * 4, cudaMemcpyHostToDevice, st_vault));
+            YOGO_CUDA_CHECK(cudaMemcpyAsync(d_vault_ptrs, h_vault_ptrs_g, ntot * sizeof(uint8_t*), cudaMemcpyHostToDevice, st_vault));
+            YOGO_CUDA_CHECK(cudaMemcpyAsync(d_vault_w, h_vault_w_g, ntot * 4, cudaMemcpyHostToDevice, st_vault));
+            constexpr int GU_KPAD = PG24SlotLayout::GU_KPAD;
+            constexpr int DN_KPAD = PG24SlotLayout::DN_KPAD;
+            g24_fwht256_quant_i8_kernel<<<1, 256, (D + 16) * 4, st_vault>>>(dv_xn, dv_xi8, dv_xsc, g24_vault.d_xsum, D, GU_KPAD, g24_seed_r(ml, 0));
+            float gmul = g24_cpu().g24_scale_mul;
+            pg24_gemv_b1_ptrs_kernel<8, 3><<<dim3((F_exp + 31) / 32, ntot), 256, GU_KPAD, st_vault>>>(
+                dv_xi8, dv_xsc, g24_vault.d_xsum, g24_vault.d_p4, d_vault_ptrs,
+                PG24SlotLayout::GATE_OFF, PG24SlotLayout::GU_PLANE_SZ, PG24SlotLayout::GU_SC_OFF,
+                dv_g, F_exp, PG24SlotLayout::GU_NOCT, 1, gmul);
+            pg24_gemv_b1_ptrs_kernel<8, 3><<<dim3((F_exp + 31) / 32, ntot), 256, GU_KPAD, st_vault>>>(
+                dv_xi8, dv_xsc, g24_vault.d_xsum, g24_vault.d_p4, d_vault_ptrs,
+                PG24SlotLayout::UP_OFF, PG24SlotLayout::GU_PLANE_SZ, PG24SlotLayout::GU_SC_OFF,
+                dv_u, F_exp, PG24SlotLayout::GU_NOCT, 1, gmul);
+            g24_mid_inv_swiglu_fwd_quant_kernel<<<ntot, 256, (2 * F_exp + 16) * 4, st_vault>>>(
+                dv_g, dv_u, dv_xi8, dv_xsc, g24_vault.d_xsum, F_exp, DN_KPAD, clamp_exp, g24_clip_prod(),
+                g24_seed_c(ml, 0), g24_seed_c(ml, 1), g24_seed_r(ml, 2));
+            pg24_gemv_b1_ptrs_kernel<4, 3><<<dim3((D + 63) / 64, ntot), 256, DN_KPAD, st_vault>>>(
+                dv_xi8, dv_xsc, g24_vault.d_xsum, g24_vault.d_p4, d_vault_ptrs,
+                PG24SlotLayout::DOWN_OFF, PG24SlotLayout::DN_PLANE_SZ, PG24SlotLayout::DN_SC_OFF,
+                dv_d, D, PG24SlotLayout::DN_NOCT, ntot, gmul);
+            g24_weighted_inv_fwht256_kernel<<<1, 256, D * 4, st_vault>>>(dv_d, d_vault_w, dv_y, ntot, D, g24_seed_c(ml, 2));
+            YOGO_CUDA_CHECK(cudaMemcpyAsync(h_y_vault, dv_y, D * 4, cudaMemcpyDeviceToHost, st_vault));
+            YOGO_CUDA_CHECK(cudaEventRecord(ev_vault_done, st_vault));
+            cudaStreamQuery(st_vault);
+            cudaSetDevice(dev_fast);
+            return;
+        }
+        if (opt.use_g24) {
+            cudaSetDevice(dev_vault);
+            YOGO_CUDA_CHECK(cudaMemcpyAsync(dv_xn, h_xn_pin, D * 4, cudaMemcpyHostToDevice, st_vault));
+            YOGO_CUDA_CHECK(cudaMemcpyAsync(d_vault_ptrs, h_vault_ptrs_g, ntot * sizeof(uint8_t*), cudaMemcpyHostToDevice, st_vault));
+            YOGO_CUDA_CHECK(cudaMemcpyAsync(d_vault_w, h_vault_w_g, ntot * 4, cudaMemcpyHostToDevice, st_vault));
+            constexpr int GU_KPAD = G24SlotLayout::GU_NQ4 * 96;
+            constexpr int DN_KPAD = G24SlotLayout::DN_NQ4 * 96;
+            g24_fwht256_quant_i8_kernel<<<1, 256, (D + 16) * 4, st_vault>>>(dv_xn, dv_xi8, dv_xsc, g24_vault.d_xsum, D, GU_KPAD, g24_seed_r(ml, 0));
+            float gmul = g24_cpu().g24_scale_mul;
+            g24_gemv_b1_ptrs_kernel<16><<<dim3((F_exp + 15) / 16, ntot), 256, GU_KPAD, st_vault>>>(
+                dv_xi8, dv_xsc, g24_vault.d_xsum, g24_vault.d_p4, d_vault_ptrs,
+                G24SlotLayout::GATE_OFF, G24SlotLayout::GU_HI_OFF, G24SlotLayout::GU_SC_OFF,
+                dv_g, F_exp, G24SlotLayout::GU_NQ4, 1, gmul);
+            g24_gemv_b1_ptrs_kernel<16><<<dim3((F_exp + 15) / 16, ntot), 256, GU_KPAD, st_vault>>>(
+                dv_xi8, dv_xsc, g24_vault.d_xsum, g24_vault.d_p4, d_vault_ptrs,
+                G24SlotLayout::UP_OFF, G24SlotLayout::GU_HI_OFF, G24SlotLayout::GU_SC_OFF,
+                dv_u, F_exp, G24SlotLayout::GU_NQ4, 1, gmul);
+            g24_mid_inv_swiglu_fwd_quant_kernel<<<ntot, 256, (2 * F_exp + 16) * 4, st_vault>>>(
+                dv_g, dv_u, dv_xi8, dv_xsc, g24_vault.d_xsum, F_exp, DN_KPAD, clamp_exp, g24_clip_prod(),
+                g24_seed_c(ml, 0), g24_seed_c(ml, 1), g24_seed_r(ml, 2));
+            g24_gemv_b1_ptrs_kernel<8><<<dim3((D + 31) / 32, ntot), 256, DN_KPAD, st_vault>>>(
+                dv_xi8, dv_xsc, g24_vault.d_xsum, g24_vault.d_p4, d_vault_ptrs,
+                G24SlotLayout::DOWN_OFF, G24SlotLayout::DN_HI_OFF, G24SlotLayout::DN_SC_OFF,
+                dv_d, D, G24SlotLayout::DN_NQ4, ntot, gmul);
+            g24_weighted_inv_fwht256_kernel<<<1, 256, D * 4, st_vault>>>(dv_d, d_vault_w, dv_y, ntot, D, g24_seed_c(ml, 2));
+            YOGO_CUDA_CHECK(cudaMemcpyAsync(h_y_vault, dv_y, D * 4, cudaMemcpyDeviceToHost, st_vault));
+            YOGO_CUDA_CHECK(cudaEventRecord(ev_vault_done, st_vault));
+            cudaStreamQuery(st_vault);
+            cudaSetDevice(dev_fast);
+            return;
+        }
         if (n1_12 == 0) { launch_vault_async(n1_16, false); return; }
         cudaSetDevice(dev_vault);
         YOGO_CUDA_CHECK(cudaMemcpyAsync(dv_xn, h_xn_pin, D * 4, cudaMemcpyHostToDevice, st_vault));
@@ -568,6 +719,91 @@ struct Glm5NextEngine {
         cudaSetDevice(dev_fast);
     }
 
+    inline void launch_fast_hybrid_moe(const uint8_t** hp_fast, const float* hw_fast, int n_fast_16, int n_fast_12, int ml = 0) {
+        int ntot = n_fast_16 + n_fast_12;
+        if (ntot <= 0) return;
+        YOGO_CUDA_CHECK(cudaMemcpyAsync(d_fast_ptrs, hp_fast, ntot * sizeof(uint8_t*), cudaMemcpyHostToDevice, st_fast));
+        YOGO_CUDA_CHECK(cudaMemcpyAsync(d_fast_w, hw_fast, ntot * 4, cudaMemcpyHostToDevice, st_fast));
+        if (opt.use_pg24) {
+            constexpr int GU_KPAD = PG24SlotLayout::GU_KPAD;
+            constexpr int DN_KPAD = PG24SlotLayout::DN_KPAD;
+            g24_fwht256_quant_i8_kernel<<<1, 256, (D + 16) * 4, st_fast>>>(d_norm, d_e8_xi8, d_e8_xsc, g24_fast.d_xsum, D, GU_KPAD, g24_seed_r(ml, 0));
+            float gmul = g24_cpu().g24_scale_mul;
+            pg24_gemv_b1_ptrs_kernel<8, 3><<<dim3((F_exp + 31) / 32, ntot), 256, GU_KPAD, st_fast>>>(
+                d_e8_xi8, d_e8_xsc, g24_fast.d_xsum, g24_fast.d_p4, d_fast_ptrs,
+                PG24SlotLayout::GATE_OFF, PG24SlotLayout::GU_PLANE_SZ, PG24SlotLayout::GU_SC_OFF,
+                d_e8_g, F_exp, PG24SlotLayout::GU_NOCT, 1, gmul);
+            pg24_gemv_b1_ptrs_kernel<8, 3><<<dim3((F_exp + 31) / 32, ntot), 256, GU_KPAD, st_fast>>>(
+                d_e8_xi8, d_e8_xsc, g24_fast.d_xsum, g24_fast.d_p4, d_fast_ptrs,
+                PG24SlotLayout::UP_OFF, PG24SlotLayout::GU_PLANE_SZ, PG24SlotLayout::GU_SC_OFF,
+                d_e8_u, F_exp, PG24SlotLayout::GU_NOCT, 1, gmul);
+            g24_mid_inv_swiglu_fwd_quant_kernel<<<ntot, 256, (2 * F_exp + 16) * 4, st_fast>>>(
+                d_e8_g, d_e8_u, d_e8_xi8, d_e8_xsc, g24_fast.d_xsum, F_exp, DN_KPAD, clamp_exp, g24_clip_prod(),
+                g24_seed_c(ml, 0), g24_seed_c(ml, 1), g24_seed_r(ml, 2));
+            pg24_gemv_b1_ptrs_kernel<4, 3><<<dim3((D + 63) / 64, ntot), 256, DN_KPAD, st_fast>>>(
+                d_e8_xi8, d_e8_xsc, g24_fast.d_xsum, g24_fast.d_p4, d_fast_ptrs,
+                PG24SlotLayout::DOWN_OFF, PG24SlotLayout::DN_PLANE_SZ, PG24SlotLayout::DN_SC_OFF,
+                d_e8_d, D, PG24SlotLayout::DN_NOCT, ntot, gmul);
+            g24_weighted_inv_fwht256_kernel<<<1, 256, D * 4, st_fast>>>(d_e8_d, d_fast_w, d_moe_out, ntot, D, g24_seed_c(ml, 2));
+            return;
+        }
+        if (opt.use_g24) {
+            constexpr int GU_KPAD = G24SlotLayout::GU_NQ4 * 96;
+            constexpr int DN_KPAD = G24SlotLayout::DN_NQ4 * 96;
+            g24_fwht256_quant_i8_kernel<<<1, 256, (D + 16) * 4, st_fast>>>(d_norm, d_e8_xi8, d_e8_xsc, g24_fast.d_xsum, D, GU_KPAD, g24_seed_r(ml, 0));
+            float gmul = g24_cpu().g24_scale_mul;
+            g24_gemv_b1_ptrs_kernel<16><<<dim3((F_exp + 15) / 16, ntot), 256, GU_KPAD, st_fast>>>(
+                d_e8_xi8, d_e8_xsc, g24_fast.d_xsum, g24_fast.d_p4, d_fast_ptrs,
+                G24SlotLayout::GATE_OFF, G24SlotLayout::GU_HI_OFF, G24SlotLayout::GU_SC_OFF,
+                d_e8_g, F_exp, G24SlotLayout::GU_NQ4, 1, gmul);
+            g24_gemv_b1_ptrs_kernel<16><<<dim3((F_exp + 15) / 16, ntot), 256, GU_KPAD, st_fast>>>(
+                d_e8_xi8, d_e8_xsc, g24_fast.d_xsum, g24_fast.d_p4, d_fast_ptrs,
+                G24SlotLayout::UP_OFF, G24SlotLayout::GU_HI_OFF, G24SlotLayout::GU_SC_OFF,
+                d_e8_u, F_exp, G24SlotLayout::GU_NQ4, 1, gmul);
+            g24_mid_inv_swiglu_fwd_quant_kernel<<<ntot, 256, (2 * F_exp + 16) * 4, st_fast>>>(
+                d_e8_g, d_e8_u, d_e8_xi8, d_e8_xsc, g24_fast.d_xsum, F_exp, DN_KPAD, clamp_exp, g24_clip_prod(),
+                g24_seed_c(ml, 0), g24_seed_c(ml, 1), g24_seed_r(ml, 2));
+            g24_gemv_b1_ptrs_kernel<8><<<dim3((D + 31) / 32, ntot), 256, DN_KPAD, st_fast>>>(
+                d_e8_xi8, d_e8_xsc, g24_fast.d_xsum, g24_fast.d_p4, d_fast_ptrs,
+                G24SlotLayout::DOWN_OFF, G24SlotLayout::DN_HI_OFF, G24SlotLayout::DN_SC_OFF,
+                d_e8_d, D, G24SlotLayout::DN_NQ4, ntot, gmul);
+            g24_weighted_inv_fwht256_kernel<<<1, 256, D * 4, st_fast>>>(d_e8_d, d_fast_w, d_moe_out, ntot, D, g24_seed_c(ml, 2));
+            return;
+        }
+        e8_fwht_quant_kernel<<<1, 256, (D + 8) * 4, st_fast>>>(d_norm, d_e8_xi8, d_e8_xsc, D);
+        int smem_g16 = (D / 4) * 4 + 512 * 8;
+        int smem_d16 = (F_exp / 4) * 4 + 512 * 8;
+        int smem_g12 = (D / 4) * 4 + 384;
+        int smem_d12 = (F_exp / 4) * 4 + 384;
+        float e12_sc = e8_cpu.e12_scale_mul;
+        if (n_fast_16 > 0) {
+            glm5_e8_gemv_ptrs_kernel<<<dim3((F_exp + 15) / 16, n_fast_16), 128, smem_g16, st_fast>>>(
+                d_e8_xi8, d_e8_xsc, d_fast_ptrs, Q_GATE_OFF, S_GATE_OFF, d_e8_g, F_exp, D, 1);
+            glm5_e8_gemv_ptrs_kernel<<<dim3((F_exp + 15) / 16, n_fast_16), 128, smem_g16, st_fast>>>(
+                d_e8_xi8, d_e8_xsc, d_fast_ptrs, Q_UP_OFF, S_UP_OFF, d_e8_u, F_exp, D, 1);
+        }
+        if (n_fast_12 > 0) {
+            glm5_e12_gemv_ptrs_kernel<<<dim3((F_exp + 15) / 16, n_fast_12), 128, smem_g12, st_fast>>>(
+                d_e8_xi8, d_e8_xsc, df_e12_lut, d_fast_ptrs + n_fast_16,
+                E12SlotLayout::Q_GATE_OFF, E12SlotLayout::S_GATE_OFF, d_e8_g + (size_t)n_fast_16 * F_exp, F_exp, D, 1, e12_sc);
+            glm5_e12_gemv_ptrs_kernel<<<dim3((F_exp + 15) / 16, n_fast_12), 128, smem_g12, st_fast>>>(
+                d_e8_xi8, d_e8_xsc, df_e12_lut, d_fast_ptrs + n_fast_16,
+                E12SlotLayout::Q_UP_OFF, E12SlotLayout::S_UP_OFF, d_e8_u + (size_t)n_fast_16 * F_exp, F_exp, D, 1, e12_sc);
+        }
+        glm5_swiglu_clamp_kernel<<<(ntot * F_exp) / 256, 256, 0, st_fast>>>(d_e8_g, d_e8_u, d_e8_g, ntot * F_exp, clamp_exp);
+        e8_fwht_quant_kernel<<<ntot, 256, (F_exp + 8) * 4, st_fast>>>(d_e8_g, d_e8_xi8, d_e8_xsc, F_exp);
+        if (n_fast_16 > 0) {
+            glm5_e8_gemv_ptrs_kernel<<<dim3((D + 15) / 16, n_fast_16), 128, smem_d16, st_fast>>>(
+                d_e8_xi8, d_e8_xsc, d_fast_ptrs, Q_DOWN_OFF, S_DOWN_OFF, d_e8_d, D, F_exp, n_fast_16);
+        }
+        if (n_fast_12 > 0) {
+            glm5_e12_gemv_ptrs_kernel<<<dim3((D + 15) / 16, n_fast_12), 128, smem_d12, st_fast>>>(
+                d_e8_xi8 + (size_t)n_fast_16 * F_exp, d_e8_xsc + n_fast_16, df_e12_lut, d_fast_ptrs + n_fast_16,
+                E12SlotLayout::Q_DOWN_OFF, E12SlotLayout::S_DOWN_OFF, d_e8_d + (size_t)n_fast_16 * D, D, F_exp, n_fast_12, e12_sc);
+        }
+        glm5_moe_weighted_add_kernel<<<D / 256, 256, 0, st_fast>>>(d_e8_d, d_fast_w, d_moe_out, ntot, D, false);
+    }
+
     inline void wait_vault_done() {
         YOGO_CUDA_CHECK(cudaEventSynchronize(ev_vault_done));
     }
@@ -581,6 +817,32 @@ struct Glm5NextEngine {
             else           cpu_e8_gemm_rows(e8_cpu, jb.q_ptr, jb.s_ptr, jb.x16_ptrs, jb.xscs, jb.y_ptrs, jb.n_tok, jb.K, jb.r0, jb.r1);
         } else if (jb.kind == 3) {
             cpu_fused_expert_eval(e8_cpu, jb.src_mem, jb.is_e12, jb.x16_ptrs, jb.xscs, jb.y_ptrs, jb.n_tok, D, F_exp, clamp_exp);
+        } else if (jb.kind == 4) {
+            cpu_g24_gemv_3op_rows(g24_cpu(), reinterpret_cast<const uint32_t*>(jb.q_ptr), jb.g24_hi, jb.s_ptr, jb.g24_x8, jb.xsc, jb.g24_xsum, jb.y_ptr, jb.r0, jb.r1, jb.g24_nq4);
+        } else if (jb.kind == 5) {
+            cpu_pg24_gemv_rows(g24_cpu(), jb.src_mem, jb.pg24_psz, jb.pg24_sc_off, jb.g24_x8, jb.xsc, jb.g24_xsum, jb.y_ptr, jb.r0, jb.r1, jb.g24_nq4, jb.pg24_np);
+        } else if (jb.kind == 6) {
+            // Parallel per-expert mid-stage: inv-FWHT(g,u) -> SwiGLU -> fwd-FWHT(a) -> AVX2 quant_i8!
+            const auto& gt = g24_cpu();
+            constexpr int DN_STRIDE = PG24SlotLayout::DN_KPAD + 16;
+            int i = jb.mid_slot, ml = jb.mid_ml;
+            float* tg = cpu_pg24_tg.data() + (size_t)i * F_exp;
+            float* tu = cpu_pg24_tu.data() + (size_t)i * F_exp;
+            float* ta = cpu_pg24_ta.data() + (size_t)i * F_exp;
+            float* tr = cpu_pg24_tr.data() + (size_t)i * F_exp;
+            cpu_fwht256_vec_pre(cpu_g.data() + (size_t)i * F_exp, tg, F_exp, gt.sign_c_g[ml], false);
+            cpu_fwht256_vec_pre(cpu_u.data() + (size_t)i * F_exp, tu, F_exp, gt.sign_c_u[ml], false);
+            cpu_swiglu_clamp(tg, tu, ta, F_exp, clamp_exp);
+            cpu_fwht256_vec_pre(ta, tr, F_exp, gt.sign_r_dn[ml], true);
+            cpu_g24_quant_x_i8(tr, F_exp, cpu_a8.data() + (size_t)i * DN_STRIDE, DN_STRIDE, cpu_a_sc[i], cpu_a_sum[i]);
+        } else if (jb.kind == 7) {
+            cpu_fused_pg24_expert_eval(g24_cpu(), jb.src_mem, jb.mid_ml, jb.pg24_np,
+                                       jb.g24_x8_ptrs, jb.xscs, jb.g24_xsums, jb.y_ptrs,
+                                       jb.n_tok, D, F_exp, clamp_exp);
+        } else if (jb.kind == 8) {
+            cpu_pg24_gemm_rows(g24_cpu(), jb.src_mem, jb.pg24_psz, jb.pg24_sc_off,
+                               jb.g24_x8_ptrs, jb.xscs, jb.g24_xsums, jb.y_ptrs,
+                               jb.n_tok, jb.r0, jb.r1, jb.g24_nq4, jb.pg24_np);
         } else if (jb.src_mem) {
             memcpy(jb.dst, jb.src_mem, jb.len);
         } else {
@@ -594,6 +856,9 @@ struct Glm5NextEngine {
 
     void start_io_pool(int n_threads) {
         pool_stop.store(false);
+        n_pool_workers = n_threads;
+        w_slot.reset(new WorkerSlot[std::max(1, n_threads)]);
+        for (int s = 0; s < JOB_RING; ++s) job_ring[s].jobs.reserve(256);
         io_workers.reserve(n_threads);
         for (int ti = 0; ti < n_threads; ++ti) {
             io_workers.emplace_back([this, ti]() {
@@ -602,7 +867,7 @@ struct Glm5NextEngine {
                 while (true) {
                     int g = job_gen.load(std::memory_order_acquire);
                     if (g == seen_gen) {
-                        // Short spin (~20 us) for back-to-back gate/up -> down bursts, then sleep so GPU/WDDM never starves!
+                        // Short spin (~20 us) for back-to-back gate/up -> mid -> down bursts, then sleep so GPU/WDDM never starves!
                         int spins = 0;
                         while ((g = job_gen.load(std::memory_order_acquire)) == seen_gen && spins < 4000) {
                             _mm_pause();
@@ -619,13 +884,18 @@ struct Glm5NextEngine {
                         }
                     }
                     seen_gen = g;
-                    int total = (int)jobs.size();
-                    while (true) {
-                        int j = job_cursor.fetch_add(1, std::memory_order_relaxed);
-                        if (j >= total) break;
-                        exec_job(hf, jobs[j]);
-                        job_remain.fetch_sub(1, std::memory_order_release);
+                    w_slot[ti].gen.store(g, std::memory_order_seq_cst);
+                    if (job_gen.load(std::memory_order_seq_cst) == g) {
+                        JobBatch& b = job_ring[g & (JOB_RING - 1)];
+                        int total = b.total;
+                        while (true) {
+                            int j = b.cursor.fetch_add(1, std::memory_order_relaxed);
+                            if (j >= total) break;
+                            exec_job(hf, b.jobs[j]);
+                            b.remain.fetch_sub(1, std::memory_order_release);
+                        }
                     }
+                    w_slot[ti].gen.store(0, std::memory_order_release);
                 }
             });
         }
@@ -633,26 +903,37 @@ struct Glm5NextEngine {
 
     void run_io_jobs() {
         if (jobs.empty()) return;
-        job_cursor.store(0, std::memory_order_relaxed);
-        job_remain.store((int)jobs.size(), std::memory_order_relaxed);
+        int next_g = job_gen.load(std::memory_order_relaxed) + 1;
+        JobBatch& b = job_ring[next_g & (JOB_RING - 1)];
+        int old_g = b.gen;
+        if (old_g != 0) {
+            for (int ti = 0; ti < n_pool_workers; ++ti) {
+                while (w_slot[ti].gen.load(std::memory_order_seq_cst) == old_g) _mm_pause();
+            }
+        }
+        b.jobs.swap(jobs);
+        jobs.clear();
+        b.total = (int)b.jobs.size();
+        b.gen   = next_g;
+        b.cursor.store(0, std::memory_order_relaxed);
+        b.remain.store(b.total, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(pool_mtx);
-            job_gen.fetch_add(1, std::memory_order_release);
+            job_gen.store(next_g, std::memory_order_seq_cst);
         }
         pool_cv.notify_all();
         HANDLE hf = nvme_handles[0];
-        int total = (int)jobs.size();
+        int total = b.total;
         while (true) {
-            int j = job_cursor.fetch_add(1, std::memory_order_relaxed);
+            int j = b.cursor.fetch_add(1, std::memory_order_relaxed);
             if (j >= total) break;
-            exec_job(hf, jobs[j]);
-            job_remain.fetch_sub(1, std::memory_order_release);
+            exec_job(hf, b.jobs[j]);
+            b.remain.fetch_sub(1, std::memory_order_release);
         }
-        while (job_remain.load(std::memory_order_acquire) > 0) _mm_pause();
-        jobs.clear();
+        while (b.remain.load(std::memory_order_acquire) > 0) _mm_pause();
     }
 
-    Glm5Mat upload_mat(const std::string& name, int dev) {
+    Glm5Mat upload_mat(const std::string& name, int dev, bool allow_q4 = false) {
         Glm5Mat out{};
         auto it = model.tensors.find(name);
         if (it == model.tensors.end()) {
@@ -668,6 +949,65 @@ struct Glm5NextEngine {
             return out;
         }
         cudaSetDevice(dev);
+        // Optional on-load coalesced Q4_0 SoA repack for heavy dense trunk projections (--dense-q4)
+        if (opt.dense_q4 && allow_q4 && (out.K % 32 == 0) && (ti.type == GGML_Q6_K || ti.type == GGML_Q8_0)) {
+            out.kind = 3;
+            size_t total = (size_t)out.M * out.K;
+            size_t nblk = total / 32;
+            std::vector<uint8_t> hq4(nblk * 16);
+            std::vector<half>    hd4(nblk);
+            auto work_q4 = [&](int r0, int r1) {
+                std::vector<float> row_f(out.K);
+                int nb_row = out.K / 32;
+                size_t row_raw_bytes = (size_t)(out.K / 256) * sizeof(BlockQ6_K);
+                const auto* src8 = reinterpret_cast<const BlockQ8_0*>(raw.data());
+                for (int r = r0; r < r1; ++r) {
+                    if (ti.type == GGML_Q6_K) {
+                        dequant_q6_k_row_host(raw.data() + (size_t)r * row_raw_bytes, out.K, row_f.data());
+                    } else {
+                        for (int b = 0; b < nb_row; ++b) {
+                            const auto& blk = src8[(size_t)r * nb_row + b];
+                            float d8 = __half2float(blk.d);
+                            for (int j = 0; j < 32; ++j) row_f[b * 32 + j] = d8 * (float)blk.qs[j];
+                        }
+                    }
+                    size_t b0 = (size_t)r * nb_row;
+                    for (int b = 0; b < nb_row; ++b) {
+                        const float* x = row_f.data() + b * 32;
+                        float am = 0.0f, maxv = 0.0f;
+                        for (int j = 0; j < 32; ++j) {
+                            float ax = fabsf(x[j]);
+                            if (ax > am) { am = ax; maxv = x[j]; }
+                        }
+                        float d = (am > 1e-12f) ? (maxv / -8.0f) : 0.0f;
+                        float id = (fabsf(d) > 1e-12f) ? (1.0f / d) : 0.0f;
+                        hd4[b0 + b] = __float2half(d);
+                        uint8_t* dst = hq4.data() + (b0 + b) * 16;
+                        for (int j = 0; j < 16; ++j) {
+                            int q0 = (int)lrintf(x[j]      * id) + 8;
+                            int q1 = (int)lrintf(x[j + 16] * id) + 8;
+                            q0 = std::max(0, std::min(15, q0));
+                            q1 = std::max(0, std::min(15, q1));
+                            dst[j] = (uint8_t)(q0 | (q1 << 4));
+                        }
+                    }
+                }
+            };
+            int nthr = (out.M >= 512) ? 8 : 1;
+            if (nthr == 1) {
+                work_q4(0, out.M);
+            } else {
+                std::vector<std::thread> ths;
+                for (int t = 0; t < nthr; ++t) ths.emplace_back(work_q4, (out.M * t) / nthr, (out.M * (t + 1)) / nthr);
+                for (auto& th : ths) th.join();
+            }
+            YOGO_CUDA_CHECK(cudaMalloc(&out.d_q8, hq4.size()));
+            YOGO_CUDA_CHECK(cudaMalloc(&out.d_s8, hd4.size() * sizeof(half)));
+            YOGO_CUDA_CHECK(cudaMemcpy(out.d_q8, hq4.data(), hq4.size(), cudaMemcpyHostToDevice));
+            YOGO_CUDA_CHECK(cudaMemcpy(out.d_s8, hd4.data(), hd4.size() * sizeof(half), cudaMemcpyHostToDevice));
+            dense_vram_bytes += hq4.size() + hd4.size() * sizeof(half);
+            return out;
+        }
         if (ti.type == GGML_Q6_K) {
             out.kind = 1;
             size_t nblk = ((size_t)out.M * out.K) / 256;
@@ -688,6 +1028,7 @@ struct Glm5NextEngine {
             YOGO_CUDA_CHECK(cudaMemcpy(out.d_qh,  hqh.data(), hqh.size(), cudaMemcpyHostToDevice));
             YOGO_CUDA_CHECK(cudaMemcpy(out.d_sc6, hsc.data(), hsc.size(), cudaMemcpyHostToDevice));
             YOGO_CUDA_CHECK(cudaMemcpy(out.d_d6,  hd.data(),  hd.size() * sizeof(half), cudaMemcpyHostToDevice));
+            dense_vram_bytes += hql.size() + hqh.size() + hsc.size() + hd.size() * sizeof(half);
             return out;
         }
         if (ti.type == GGML_Q8_0) {
@@ -705,6 +1046,7 @@ struct Glm5NextEngine {
             YOGO_CUDA_CHECK(cudaMalloc(&out.d_s8, nblk * sizeof(half)));
             YOGO_CUDA_CHECK(cudaMemcpy(out.d_q8, hq.data(), total, cudaMemcpyHostToDevice));
             YOGO_CUDA_CHECK(cudaMemcpy(out.d_s8, hs.data(), nblk * sizeof(half), cudaMemcpyHostToDevice));
+            dense_vram_bytes += total + nblk * sizeof(half);
             return out;
         }
         fprintf(stderr, "[GLM5] Unsupported mat type %u for %s\n", ti.type, name.c_str());
@@ -772,6 +1114,8 @@ struct Glm5NextEngine {
         }
         if (m.kind == 1) {
             gemv_q6_k_soa_dp4a_kernel<<<(m.M + 7) / 8, 256, 0, st_fast>>>(m.d_ql, m.d_qh, m.d_sc6, m.d_d6, d_xq, d_xs, d_y, m.M, m.K);
+        } else if (m.kind == 3) {
+            gemv_q4_0_soa_dp4a_kernel<<<(m.M + 7) / 8, 256, 0, st_fast>>>(m.d_q8, m.d_s8, d_xq, d_xs, d_y, m.M, m.K);
         } else {
             gemv_q8_0_soa_kernel<<<(m.M + 3) / 4, 128, 0, st_fast>>>(m.d_q8, m.d_s8, d_xq, d_xs, d_y, m.M, m.K);
         }
@@ -788,6 +1132,9 @@ struct Glm5NextEngine {
         if (m.kind == 1) {
             gemm_q6_k_soa_dp4a_kernel<<<(m.M + 7) / 8, 256, 0, st_fast>>>(
                 m.d_ql, m.d_qh, m.d_sc6, m.d_d6, d_xq_b, d_xs_b, d_y, m.M, m.K, B);
+        } else if (m.kind == 3) {
+            gemm_q4_0_soa_dp4a_kernel<<<(m.M + 7) / 8, 256, 0, st_fast>>>(
+                m.d_q8, m.d_s8, d_xq_b, d_xs_b, d_y, m.M, m.K, B);
         } else {
             gemm_q8_0_soa_kernel<<<(m.M + 3) / 4, 128, 0, st_fast>>>(
                 m.d_q8, m.d_s8, d_xq_b, d_xs_b, d_y, m.M, m.K, B);
@@ -1014,12 +1361,14 @@ struct Glm5NextEngine {
         }
 
         // 5. Load host token_embd (0 VRAM!) + GPU output head + 45 trunk dense layers
-        printf("[GLM5] Loading dense trunk (6.68 GiB) onto GPU %d...\n", dev_fast);
+        dense_vram_bytes = 0;
+        printf("[GLM5] Loading dense trunk (%s) onto GPU %d...\n",
+               opt.dense_q4 ? "Coalesced Q4_0 SoA repack (~4.0 GiB)" : "native Q6_K/Q8_0 (6.68 GiB)", dev_fast);
         if (!model.read_tensor_host("token_embd.weight", h_tok_embd_q6k)) {
             fprintf(stderr, "[GLM5] Missing token_embd.weight\n"); return false;
         }
         d_out_norm = upload_f32("output_norm.weight", dev_fast);
-        w_lm_head  = upload_mat("output.weight", dev_fast);
+        w_lm_head  = upload_mat("output.weight", dev_fast, false); // keep LM head exact Q6_K!
 
         layers.resize(L);
         int max_pools = opt.max_ctx / idx_kpool + 2;
@@ -1031,23 +1380,23 @@ struct Glm5NextEngine {
 
             ly.d_attn_norm = upload_f32(p + "attn_norm.weight", dev_fast);
             ly.d_ffn_norm  = upload_f32(p + "ffn_norm.weight", dev_fast);
-            ly.hc_attn_fn      = upload_mat(p + "hc_attn_fn.weight", dev_fast);
+            ly.hc_attn_fn      = upload_mat(p + "hc_attn_fn.weight", dev_fast, false);
             ly.d_hc_attn_base  = upload_f32(p + "hc_attn_base.weight", dev_fast);
             ly.d_hc_attn_scale = upload_f32(p + "hc_attn_scale.weight", dev_fast);
-            ly.hc_ffn_fn       = upload_mat(p + "hc_ffn_fn.weight", dev_fast);
+            ly.hc_ffn_fn       = upload_mat(p + "hc_ffn_fn.weight", dev_fast, false);
             ly.d_hc_ffn_base   = upload_f32(p + "hc_ffn_base.weight", dev_fast);
             ly.d_hc_ffn_scale  = upload_f32(p + "hc_ffn_scale.weight", dev_fast);
 
             if (!ly.is_mla) {
-                ly.wq = upload_mat(p + "attn_q.weight", dev_fast);
-                ly.wk = upload_mat(p + "attn_k.weight", dev_fast);
-                ly.wv = upload_mat(p + "attn_v.weight", dev_fast);
-                ly.wo = upload_mat(p + "attn_output.weight", dev_fast);
-                ly.ssm_f_a  = upload_mat(p + "ssm_f_a.weight", dev_fast);
-                ly.ssm_f_b  = upload_mat(p + "ssm_f_b.weight", dev_fast);
-                ly.ssm_g_a  = upload_mat(p + "ssm_g_a.weight", dev_fast);
-                ly.ssm_g_b  = upload_mat(p + "ssm_g_b.weight", dev_fast);
-                ly.ssm_beta = upload_mat(p + "ssm_beta.weight", dev_fast);
+                ly.wq = upload_mat(p + "attn_q.weight", dev_fast, true);
+                ly.wk = upload_mat(p + "attn_k.weight", dev_fast, true);
+                ly.wv = upload_mat(p + "attn_v.weight", dev_fast, true);
+                ly.wo = upload_mat(p + "attn_output.weight", dev_fast, true);
+                ly.ssm_f_a  = upload_mat(p + "ssm_f_a.weight", dev_fast, false);
+                ly.ssm_f_b  = upload_mat(p + "ssm_f_b.weight", dev_fast, false);
+                ly.ssm_g_a  = upload_mat(p + "ssm_g_a.weight", dev_fast, false);
+                ly.ssm_g_b  = upload_mat(p + "ssm_g_b.weight", dev_fast, false);
+                ly.ssm_beta = upload_mat(p + "ssm_beta.weight", dev_fast, false);
                 ly.d_ssm_q_conv = upload_f32(p + "ssm_conv1d_q.weight", dev_fast);
                 ly.d_ssm_k_conv = upload_f32(p + "ssm_conv1d_k.weight", dev_fast);
                 ly.d_ssm_v_conv = upload_f32(p + "ssm_conv1d_v.weight", dev_fast);
@@ -1060,19 +1409,19 @@ struct Glm5NextEngine {
                 YOGO_CUDA_CHECK(cudaMalloc(&ly.d_conv_v, (size_t)D_inner * 3 * sizeof(float)));
                 YOGO_CUDA_CHECK(cudaMalloc(&ly.d_kda_state, (size_t)H * D_kda * D_kda * sizeof(float)));
             } else {
-                ly.wq_a      = upload_mat(p + "attn_q_a.weight", dev_fast);
-                ly.wq_b      = upload_mat(p + "attn_q_b.weight", dev_fast);
-                ly.wkv_a_mqa = upload_mat(p + "attn_kv_a_mqa.weight", dev_fast);
-                ly.wo        = upload_mat(p + "attn_output.weight", dev_fast);
+                ly.wq_a      = upload_mat(p + "attn_q_a.weight", dev_fast, false);
+                ly.wq_b      = upload_mat(p + "attn_q_b.weight", dev_fast, true);
+                ly.wkv_a_mqa = upload_mat(p + "attn_kv_a_mqa.weight", dev_fast, false);
+                ly.wo        = upload_mat(p + "attn_output.weight", dev_fast, true);
                 ly.d_q_a_norm  = upload_f32(p + "attn_q_a_norm.weight", dev_fast);
                 ly.d_kv_a_norm = upload_f32(p + "attn_kv_a_norm.weight", dev_fast);
                 upload_q8_3d(p + "attn_k_b.weight", dev_fast, ly.d_wk_b_q, ly.d_wk_b_d);
                 upload_q8_3d(p + "attn_v_b.weight", dev_fast, ly.d_wv_b_q, ly.d_wv_b_d);
 
                 ly.d_idx_proj = upload_f32(p + "indexer.proj.weight", dev_fast);
-                ly.idx_k      = upload_mat(p + "indexer.attn_k.weight", dev_fast);
-                ly.idx_q_b    = upload_mat(p + "indexer.attn_q_b.weight", dev_fast);
-                ly.idx_gate   = upload_mat(p + "indexer_compressor_gate.weight", dev_fast);
+                ly.idx_k      = upload_mat(p + "indexer.attn_k.weight", dev_fast, false);
+                ly.idx_q_b    = upload_mat(p + "indexer.attn_q_b.weight", dev_fast, false);
+                ly.idx_gate   = upload_mat(p + "indexer_compressor_gate.weight", dev_fast, false);
                 ly.d_idx_k_norm   = upload_f32(p + "indexer.k_norm.weight", dev_fast);
                 ly.d_idx_k_norm_b = upload_f32(p + "indexer.k_norm.bias", dev_fast);
                 ly.d_idx_ape      = upload_f32(p + "indexer_compressor_ape.weight", dev_fast);
@@ -1084,18 +1433,22 @@ struct Glm5NextEngine {
             }
 
             if (ly.is_dense) {
-                ly.ffn_gate = upload_mat(p + "ffn_gate.weight", dev_fast);
-                ly.ffn_up   = upload_mat(p + "ffn_up.weight", dev_fast);
-                ly.ffn_down = upload_mat(p + "ffn_down.weight", dev_fast);
+                ly.ffn_gate = upload_mat(p + "ffn_gate.weight", dev_fast, true);
+                ly.ffn_up   = upload_mat(p + "ffn_up.weight", dev_fast, true);
+                ly.ffn_down = upload_mat(p + "ffn_down.weight", dev_fast, true);
             } else {
                 ly.d_router      = upload_f32(p + "ffn_gate_inp.weight", dev_fast);
                 ly.d_exp_probs_b = upload_f32(p + "exp_probs_b.bias", dev_fast);
-                ly.sh_gate = upload_mat(p + "ffn_gate_shexp.weight", dev_fast);
-                ly.sh_up   = upload_mat(p + "ffn_up_shexp.weight", dev_fast);
-                ly.sh_down = upload_mat(p + "ffn_down_shexp.weight", dev_fast);
+                cudaSetDevice(dev_fast);
+                YOGO_CUDA_CHECK(cudaMalloc(&ly.d_exp_grav_b, (size_t)E * sizeof(float)));
+                YOGO_CUDA_CHECK(cudaMemset(ly.d_exp_grav_b, 0, (size_t)E * sizeof(float)));
+                ly.sh_gate = upload_mat(p + "ffn_gate_shexp.weight", dev_fast, true);
+                ly.sh_up   = upload_mat(p + "ffn_up_shexp.weight", dev_fast, true);
+                ly.sh_down = upload_mat(p + "ffn_down_shexp.weight", dev_fast, true);
             }
             if (i % 10 == 0 || i == L - 1) printf("  loaded layer %d/%d\n", i + 1, L);
         }
+        printf("[GLM5] Dense trunk uploaded: %.2f GiB on GPU %d\n", dense_vram_bytes / (1024.0*1024.0*1024.0), dev_fast);
 
         // 5b. Load Universal Native NextN / MTP Layer (blk.45) if --mtp K > 0 and --mtp-e12 is provided!
         if (opt.mtp_k > 0 && !opt.mtp_e12_path.empty() && model.tensors.count("blk.45.nextn.eh_proj.weight")) {
@@ -1168,7 +1521,9 @@ struct Glm5NextEngine {
         bool need_spec = (opt.tsd_k > 0 || opt.mtp_k > 0);
         bool zero_nvme_expected = (opt.cpu_ram && !opt.cold_e12_path.empty());
         stage_cap = (need_spec && !zero_nvme_expected) ? STAGE_SLOTS : 8;
+        size_t cslot = cold_slot_bytes();
         if (opt.cpu_ram || mtp_loaded) e8_cpu.init();
+        if (opt.use_g24 || opt.use_pg24) g24_cpu().init();
         size_t free_fast = 0, tot_fast = 0;
         cudaSetDevice(dev_fast);
         cudaMemGetInfo(&free_fast, &tot_fast);
@@ -1176,7 +1531,20 @@ struct Glm5NextEngine {
         size_t headroom_fast = need_spec ? (640ull << 20) : ((opt.cgte_tau > 0.0f) ? (560ull << 20) : (384ull << 20));
         size_t avail_dyn = (free_fast > stage_bytes + headroom_fast) ? (free_fast - stage_bytes - headroom_fast) : 0;
         if (opt.dyn_gb >= 0) avail_dyn = std::min(avail_dyn, (size_t)(opt.dyn_gb * 1024.0 * 1024.0 * 1024.0));
-        dyn_cap = (int)(avail_dyn / SLOT_BYTES);
+        if (opt.vram_e12 && !opt.cold_e12_path.empty()) {
+            if (opt.vram_all_e12) {
+                dyn_cap = 0;
+                dyn_e12_cap = (int)(avail_dyn / cslot);
+            } else {
+                // Keep up to 430 lossless E8-16b slots on GPU 0 and pack all freed VRAM (e.g. from --dense-q4) with E8-12b!
+                dyn_cap = std::min((int)(avail_dyn / SLOT_BYTES), 430);
+                size_t rem_f = avail_dyn - (size_t)dyn_cap * SLOT_BYTES;
+                dyn_e12_cap = (int)(rem_f / cslot);
+            }
+        } else {
+            dyn_cap = (int)(avail_dyn / SLOT_BYTES);
+            dyn_e12_cap = 0;
+        }
 
         if (dev_vault >= 0) {
             size_t free_v = 0, tot_v = 0;
@@ -1186,24 +1554,43 @@ struct Glm5NextEngine {
             size_t avail_v = (free_v > headroom_v) ? (free_v - headroom_v) : 0;
             if (opt.vault_gb >= 0) avail_v = std::min(avail_v, (size_t)(opt.vault_gb * 1024.0 * 1024.0 * 1024.0));
             if (opt.vram_e12 && !opt.cold_e12_path.empty()) {
-                // Hybrid GPU 1 Vault: 1,000 lossless E8-16b slots + ~1,015 PCIe-swappable E8-12b slots!
-                vault_cap = std::min((int)(avail_v / SLOT_BYTES), 1000);
-                size_t rem_v = avail_v - (size_t)vault_cap * SLOT_BYTES;
-                vault_e12_cap = (int)(rem_v / E12SlotLayout::SLOT_BYTES);
-                YOGO_CUDA_CHECK(cudaMalloc(&d_vault_pool, (size_t)vault_cap * SLOT_BYTES));
-                YOGO_CUDA_CHECK(cudaMalloc(&d_vault_e12_pool, (size_t)vault_e12_cap * E12SlotLayout::SLOT_BYTES));
-                YOGO_CUDA_CHECK(cudaMalloc(&dv_e12_lut, 4096 * sizeof(uint64_t)));
-                e8_cpu.init();
-                YOGO_CUDA_CHECK(cudaMemcpy(dv_e12_lut, e8_cpu.e12_i8, 4096 * sizeof(uint64_t), cudaMemcpyHostToDevice));
+                if (opt.vram_all_e12) {
+                    vault_cap = 0;
+                    vault_e12_cap = (int)(avail_v / cslot);
+                } else {
+                    // Hybrid GPU 1 Vault: 1,000 lossless E8-16b slots + ~1,015 PCIe-swappable E8-12b slots!
+                    vault_cap = std::min((int)(avail_v / SLOT_BYTES), 1000);
+                    size_t rem_v = avail_v - (size_t)vault_cap * SLOT_BYTES;
+                    vault_e12_cap = (int)(rem_v / cslot);
+                }
+                if (vault_cap > 0) YOGO_CUDA_CHECK(cudaMalloc(&d_vault_pool, (size_t)vault_cap * SLOT_BYTES));
+                if (vault_e12_cap > 0) YOGO_CUDA_CHECK(cudaMalloc(&d_vault_e12_pool, (size_t)vault_e12_cap * cslot));
+                if (opt.use_g24 || opt.use_pg24) {
+                    g24_vault.init_on_current_device(g24_cpu());
+                } else {
+                    YOGO_CUDA_CHECK(cudaMalloc(&dv_e12_lut, 4096 * sizeof(uint64_t)));
+                    e8_cpu.init();
+                    YOGO_CUDA_CHECK(cudaMemcpy(dv_e12_lut, e8_cpu.e12_i8, 4096 * sizeof(uint64_t), cudaMemcpyHostToDevice));
+                }
             } else {
                 vault_cap = (int)(avail_v / SLOT_BYTES);
                 vault_e12_cap = 0;
-                YOGO_CUDA_CHECK(cudaMalloc(&d_vault_pool, (size_t)vault_cap * SLOT_BYTES));
+                if (vault_cap > 0) YOGO_CUDA_CHECK(cudaMalloc(&d_vault_pool, (size_t)vault_cap * SLOT_BYTES));
             }
         }
 
         cudaSetDevice(dev_fast);
-        YOGO_CUDA_CHECK(cudaMalloc(&d_dyn_pool, (size_t)dyn_cap * SLOT_BYTES));
+        if (dyn_cap > 0) YOGO_CUDA_CHECK(cudaMalloc(&d_dyn_pool, (size_t)dyn_cap * SLOT_BYTES));
+        if (dyn_e12_cap > 0) {
+            YOGO_CUDA_CHECK(cudaMalloc(&d_dyn_e12_pool, (size_t)dyn_e12_cap * cslot));
+            if (opt.use_g24 || opt.use_pg24) {
+                g24_fast.init_on_current_device(g24_cpu());
+            } else {
+                YOGO_CUDA_CHECK(cudaMalloc(&df_e12_lut, 4096 * sizeof(uint64_t)));
+                e8_cpu.init();
+                YOGO_CUDA_CHECK(cudaMemcpy(df_e12_lut, e8_cpu.e12_i8, 4096 * sizeof(uint64_t), cudaMemcpyHostToDevice));
+            }
+        }
         YOGO_CUDA_CHECK(cudaMalloc(&d_stage_pool, stage_bytes));
 
         // 8. Initialize YogoTierCache prior & ranking
@@ -1228,11 +1615,15 @@ struct Glm5NextEngine {
         size_t ram_budget_bytes = (size_t)(ram_budget_gb * 1024.0 * 1024.0 * 1024.0);
         int total_exp = L_moe * E;
         vault_e12_slot.assign(total_exp, -1);
-        int max_non_vram = std::max(0, total_exp - vault_cap - dyn_cap - vault_e12_cap);
+        dyn_e12_slot.assign(total_exp, -1);
+        int max_non_vram = std::max(0, total_exp - vault_cap - dyn_cap - vault_e12_cap - dyn_e12_cap);
         int n_warm_e16 = 0, n_cold_e12 = 0;
         if (use_cold_e12) {
-            constexpr size_t E12_SZ = E12SlotLayout::SLOT_BYTES;
-            if ((size_t)max_non_vram * E12_SZ <= ram_budget_bytes) {
+            size_t E12_SZ = cslot;
+            if (opt.vram_all_e12) {
+                n_warm_e16 = 0;
+                n_cold_e12 = std::min(max_non_vram, (int)(ram_budget_bytes / E12_SZ));
+            } else if ((size_t)max_non_vram * E12_SZ <= ram_budget_bytes) {
                 size_t extra = ram_budget_bytes - (size_t)max_non_vram * E12_SZ;
                 n_warm_e16 = std::min(max_non_vram, (int)(extra / (SLOT_BYTES - E12_SZ)));
                 n_cold_e12 = max_non_vram - n_warm_e16;
@@ -1247,17 +1638,21 @@ struct Glm5NextEngine {
             ram_cap = n_warm_e16;
         }
 
-        double ram_gb_used = ((double)n_warm_e16 * SLOT_BYTES + (double)n_cold_e12 * E12SlotLayout::SLOT_BYTES) / (1024.0*1024.0*1024.0);
-        printf("[GLM5] Tier Plan (total %d experts):\n", total_exp);
-        printf("  Tier 1 Dyn   (GPU %d): %4d experts E8-16b (%.2f GiB, #1 hottest!)\n", dev_fast, dyn_cap, dyn_cap * SLOT_BYTES / (1024.0*1024.0*1024.0));
-        printf("  Tier 2 Vault (GPU %d): %4d E8-16b (%.2f GiB) + %4d E8-12b (%.2f GiB)\n",
+        const char* cfmt = opt.use_pg24 ? "P-G24" : (opt.use_g24 ? "Golay-24" : "E8-12b");
+        double ram_gb_used = ((double)n_warm_e16 * SLOT_BYTES + (double)n_cold_e12 * cslot) / (1024.0*1024.0*1024.0);
+        int tot_vram_exp = dyn_cap + dyn_e12_cap + vault_cap + vault_e12_cap;
+        printf("[GLM5] Tier Plan (total %d experts, VRAM total = %d = %.1f%%):\n", total_exp, tot_vram_exp, 100.0 * tot_vram_exp / total_exp);
+        printf("  Tier 1 Dyn   (GPU %d): %4d E8-16b (%.2f GiB) + %4d %s (%.2f GiB) [#1 hottest!]\n",
+               dev_fast, dyn_cap, dyn_cap * SLOT_BYTES / (1024.0*1024.0*1024.0),
+               dyn_e12_cap, cfmt, dyn_e12_cap * cslot / (1024.0*1024.0*1024.0));
+        printf("  Tier 2 Vault (GPU %d): %4d E8-16b (%.2f GiB) + %4d %s (%.2f GiB)\n",
                dev_vault, vault_cap, vault_cap * SLOT_BYTES / (1024.0*1024.0*1024.0),
-               vault_e12_cap, vault_e12_cap * E12SlotLayout::SLOT_BYTES / (1024.0*1024.0*1024.0));
-        printf("  Tier 3 RAM Pool      : %4d experts (%d E8-16b + %d E8-12b = %.2f GiB, free RAM was %.2f GiB)\n",
-               ram_cap, n_warm_e16, n_cold_e12, ram_gb_used, free_ram_gb);
-        zero_nvme_mode = (total_exp - vault_cap - dyn_cap - vault_e12_cap - ram_cap == 0);
-        printf("  Tier 4 NVMe tail     : %4d experts (%.2f GiB)%s\n", total_exp - vault_cap - dyn_cap - vault_e12_cap - ram_cap,
-               (total_exp - vault_cap - dyn_cap - vault_e12_cap - ram_cap) * SLOT_BYTES / (1024.0*1024.0*1024.0),
+               vault_e12_cap, cfmt, vault_e12_cap * cslot / (1024.0*1024.0*1024.0));
+        printf("  Tier 3 RAM Pool      : %4d experts (%d E8-16b + %d %s = %.2f GiB, free RAM was %.2f GiB)\n",
+               ram_cap, n_warm_e16, n_cold_e12, cfmt, ram_gb_used, free_ram_gb);
+        zero_nvme_mode = (total_exp - tot_vram_exp - ram_cap == 0);
+        printf("  Tier 4 NVMe tail     : %4d experts (%.2f GiB)%s\n", total_exp - tot_vram_exp - ram_cap,
+               (total_exp - tot_vram_exp - ram_cap) * SLOT_BYTES / (1024.0*1024.0*1024.0),
                zero_nvme_mode ? " [ZERO-NVME LOCKED]" : "");
 
         // 10. Open NVMe handles & allocate NVMe staging buffers
@@ -1273,7 +1668,7 @@ struct Glm5NextEngine {
         nvme_stage.resize(stage_cap);
         for (int s = 0; s < stage_cap; ++s) {
             nvme_stage[s] = (uint8_t*)VirtualAlloc(NULL, SLOT_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-            YOGO_CUDA_CHECK(cudaHostRegister(nvme_stage[s], SLOT_BYTES, cudaHostRegisterDefault));
+            YOGO_CUDA_CHECK(cudaHostRegister(nvme_stage[s], SLOT_BYTES, cudaHostRegisterPortable));
         }
 
         // 11. Populate Vault, Dyn, and Pinned RAM pool in prior-rank order!
@@ -1311,38 +1706,77 @@ struct Glm5NextEngine {
                 fflush(stdout);
             }
         }
-        // 1b) Detect .e12 version (v2 = built-in per-group unbiased scale -> e12_scale_mul = 1.0!)
+        // 1b) Detect .e12 / .g24 header
         uint64_t cold_e12_data_off = 4096;
         if (!opt.cold_e12_path.empty()) {
             FILE* fe = fopen(opt.cold_e12_path.c_str(), "rb");
-            if (!fe) { fprintf(stderr, "[GLM5] Cannot open cold .e12: %s\n", opt.cold_e12_path.c_str()); return false; }
-            YogoE12Header eh{}; fread(&eh, sizeof(eh), 1, fe); fclose(fe);
-            if (memcmp(eh.magic, "YOGOE12A", 8) != 0) { fprintf(stderr, "[GLM5] Bad magic in %s\n", opt.cold_e12_path.c_str()); return false; }
-            cold_e12_data_off = eh.data_offset;
-            if (std::getenv("GLM5_E12_SCALE") == nullptr) {
-                // v2 stores per-group s_unb (1/cos^2); 0.86 converts to variance-preserving s_rms (matched to E8-16b VRAM across 45 layers!)
-                e8_cpu.e12_scale_mul = (eh.version >= 2) ? 0.86f : 1.20f;
+            if (!fe) { fprintf(stderr, "[GLM5] Cannot open cold pack: %s\n", opt.cold_e12_path.c_str()); return false; }
+            if (opt.use_pg24) {
+                YogoPG24Header ph{}; fread(&ph, sizeof(ph), 1, fe); fclose(fe);
+                if (memcmp(ph.magic, "YOGOPG24", 8) != 0) { fprintf(stderr, "[GLM5] Bad YOGOPG24 magic in %s\n", opt.cold_e12_path.c_str()); return false; }
+                if (ph.w0 != 16 || ph.w1 != 12 || ph.w2 != 9 || ph.slot_bytes != PG24SlotLayout::SLOT_BYTES) {
+                    fprintf(stderr, "[GLM5] Incompatible YOGOPG24 params (w=%u:%u:%u slot=%llu)\n", ph.w0, ph.w1, ph.w2, (unsigned long long)ph.slot_bytes);
+                    return false;
+                }
+                cold_e12_data_off = ph.data_offset;
+                printf("[GLM5] Progressive 1.50-bpw P-G24 format v%u (16:12:9, zero-j3, %.3f MiB/exp, tau2=%.3f tau1=%.3f)\n",
+                       ph.version, ph.slot_bytes / (1024.0*1024.0), opt.pg24_tau2, opt.pg24_tau1);
+            } else if (opt.use_g24) {
+                YogoG24Header gh{}; fread(&gh, sizeof(gh), 1, fe); fclose(fe);
+                if (memcmp(gh.magic, "YOGOG24A", 8) != 0) { fprintf(stderr, "[GLM5] Bad YOGOG24A magic in %s\n", opt.cold_e12_path.c_str()); return false; }
+                if (fabsf(gh.c1 - 3.85f) > 1e-3f || fabsf(gh.c2 - 2.43f) > 1e-3f || gh.slot_bytes != G24SlotLayout::SLOT_BYTES) {
+                    fprintf(stderr, "[GLM5] Incompatible YOGOG24A params (c1=%.3f c2=%.3f slot=%llu)\n", gh.c1, gh.c2, (unsigned long long)gh.slot_bytes);
+                    return false;
+                }
+                cold_e12_data_off = gh.data_offset;
+                printf("[GLM5] Unified 1.44-bpw Golay-24 format v%u (DblHad-256, %.3f MiB/exp, g24_scale_mul=%.2f, clip_prod=%d)\n",
+                       gh.version, gh.slot_bytes / (1024.0*1024.0), g24_cpu().g24_scale_mul, g24_clip_prod() ? 1 : 0);
+            } else {
+                YogoE12Header eh{}; fread(&eh, sizeof(eh), 1, fe); fclose(fe);
+                if (memcmp(eh.magic, "YOGOE12A", 8) != 0) { fprintf(stderr, "[GLM5] Bad magic in %s\n", opt.cold_e12_path.c_str()); return false; }
+                cold_e12_data_off = eh.data_offset;
+                if (std::getenv("GLM5_E12_SCALE") == nullptr) {
+                    e8_cpu.e12_scale_mul = (eh.version >= 2) ? 0.86f : 1.20f;
+                }
+                printf("[GLM5] Cold .e12 format v%u (%s) | e12_scale_mul=%.2f\n",
+                       eh.version, eh.version >= 2 ? "Direct Unbiased Scale" : "Legacy LS Scale", e8_cpu.e12_scale_mul);
             }
-            printf("[GLM5] Cold .e12 format v%u (%s) | e12_scale_mul=%.2f\n",
-                   eh.version, eh.version >= 2 ? "Direct Unbiased Scale" : "Legacy LS Scale", e8_cpu.e12_scale_mul);
         }
-        // 1c) Preload Hybrid GPU 1 E8-12b sub-vault directly from .e12 (if --vram-e12)!
-        if (vault_e12_cap > 0) {
+        // 1c) Preload Hybrid GPU 0 + GPU 1 cold-format sub-vaults directly from .e12 / .g24!
+        if (dyn_e12_cap > 0 || vault_e12_cap > 0) {
             HANDLE he12 = CreateFileA(opt.cold_e12_path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, flags, NULL);
-            if (he12 == INVALID_HANDLE_VALUE) { fprintf(stderr, "[GLM5] Cannot open .e12 for GPU1 sub-vault\n"); return false; }
-            printf("[GLM5] Preloading %d GPU1 E8-12b sub-vault experts (%.2f GiB)...\n",
-                   vault_e12_cap, vault_e12_cap * E12SlotLayout::SLOT_BYTES / (1024.0*1024.0*1024.0));
-            cudaSetDevice(dev_vault);
+            if (he12 == INVALID_HANDLE_VALUE) { fprintf(stderr, "[GLM5] Cannot open %s for VRAM sub-vaults\n", opt.cold_e12_path.c_str()); return false; }
             int base_k = vault_cap + dyn_cap;
-            for (int s = 0; s < vault_e12_cap && (base_k + s) < total_exp; ++s) {
-                int idx = order[base_k + s];
-                vault_e12_slot[idx] = s;
-                uint64_t off = cold_e12_data_off + (uint64_t)idx * E12SlotLayout::SLOT_BYTES;
-                OVERLAPPED ov{}; ov.Offset = (DWORD)(off & 0xFFFFFFFFull); ov.OffsetHigh = (DWORD)(off >> 32);
-                DWORD got = 0;
-                ReadFile(he12, nvme_stage[0], (DWORD)E12SlotLayout::SLOT_BYTES, &got, &ov);
-                YOGO_CUDA_CHECK(cudaMemcpy(d_vault_e12_pool + (size_t)s * E12SlotLayout::SLOT_BYTES,
-                                           nvme_stage[0], E12SlotLayout::SLOT_BYTES, cudaMemcpyHostToDevice));
+            if (dyn_e12_cap > 0) {
+                printf("[GLM5] Preloading %d GPU0 %s sub-vault experts (%.2f GiB)...\n",
+                       dyn_e12_cap, cfmt, dyn_e12_cap * cslot / (1024.0*1024.0*1024.0));
+                cudaSetDevice(dev_fast);
+                for (int s = 0; s < dyn_e12_cap && (base_k + s) < total_exp; ++s) {
+                    int idx = order[base_k + s];
+                    dyn_e12_slot[idx] = s;
+                    uint64_t off = cold_e12_data_off + (uint64_t)idx * cslot;
+                    OVERLAPPED ov{}; ov.Offset = (DWORD)(off & 0xFFFFFFFFull); ov.OffsetHigh = (DWORD)(off >> 32);
+                    DWORD got = 0;
+                    ReadFile(he12, nvme_stage[0], (DWORD)cslot, &got, &ov);
+                    YOGO_CUDA_CHECK(cudaMemcpy(d_dyn_e12_pool + (size_t)s * cslot,
+                                               nvme_stage[0], cslot, cudaMemcpyHostToDevice));
+                }
+                base_k += dyn_e12_cap;
+            }
+            if (vault_e12_cap > 0) {
+                printf("[GLM5] Preloading %d GPU1 %s sub-vault experts (%.2f GiB)...\n",
+                       vault_e12_cap, cfmt, vault_e12_cap * cslot / (1024.0*1024.0*1024.0));
+                cudaSetDevice(dev_vault);
+                for (int s = 0; s < vault_e12_cap && (base_k + s) < total_exp; ++s) {
+                    int idx = order[base_k + s];
+                    vault_e12_slot[idx] = s;
+                    uint64_t off = cold_e12_data_off + (uint64_t)idx * cslot;
+                    OVERLAPPED ov{}; ov.Offset = (DWORD)(off & 0xFFFFFFFFull); ov.OffsetHigh = (DWORD)(off >> 32);
+                    DWORD got = 0;
+                    ReadFile(he12, nvme_stage[0], (DWORD)cslot, &got, &ov);
+                    YOGO_CUDA_CHECK(cudaMemcpy(d_vault_e12_pool + (size_t)s * cslot,
+                                               nvme_stage[0], cslot, cudaMemcpyHostToDevice));
+                }
             }
             CloseHandle(he12);
             cudaSetDevice(dev_fast);
@@ -1367,51 +1801,46 @@ struct Glm5NextEngine {
             ram_e16_alloc += n;
         }
         int e12_slab_start = (int)ram_slabs.size();
-        // 2b) E8-12b cold RAM slabs (4.594 MiB/exp, +64B pad per slab!)
+        // 2b) Cold RAM slabs (E8-12b or Golay-24, +64B pad per slab!)
         while (ram_e12_alloc < n_cold_e12) {
             int n = std::min(SLAB_SLOTS, n_cold_e12 - ram_e12_alloc);
-            size_t bytes = (size_t)n * E12SlotLayout::SLOT_BYTES;
+            size_t bytes = (size_t)n * cslot;
             uint8_t* ptr = (uint8_t*)VirtualAlloc(NULL, bytes + 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             if (!ptr) { n_cold_e12 = ram_e12_alloc; break; }
             ram_slabs.push_back({ptr, bytes, n, false});
             ram_e12_alloc += n;
         }
         ram_cap = ram_e16_alloc + ram_e12_alloc;
-        printf("[GLM5] RAM Pool allocated: %d E8-16b (%.2f GiB) + %d E8-12b (%.2f GiB)\n",
+        printf("[GLM5] RAM Pool allocated: %d E8-16b (%.2f GiB) + %d %s (%.2f GiB)\n",
                ram_e16_alloc, ram_e16_alloc * SLOT_BYTES / (1024.0*1024.0*1024.0),
-               ram_e12_alloc, ram_e12_alloc * E12SlotLayout::SLOT_BYTES / (1024.0*1024.0*1024.0));
+               ram_e12_alloc, cfmt, ram_e12_alloc * cslot / (1024.0*1024.0*1024.0));
 
-        // Assign RAM pointers: hottest non-VRAM -> E8-16b warm slabs, coldest -> E8-12b slabs!
+        // Assign RAM pointers: hottest non-VRAM -> E8-16b warm slabs, coldest -> E8-12b/G24 slabs!
         int cur_slab = 0, cur_in_slab = 0;
         for (int idx : order) {
-            if (cache.vault_slot[idx] >= 0 || cache.dyn_slot[idx] >= 0 || vault_e12_slot[idx] >= 0) continue;
+            if (cache.vault_slot[idx] >= 0 || cache.dyn_slot[idx] >= 0 || vault_e12_slot[idx] >= 0 || dyn_e12_slot[idx] >= 0) continue;
             if (cur_slab >= (int)ram_slabs.size()) break;
             bool is_e12 = (cur_slab >= e12_slab_start);
-            size_t ssz = is_e12 ? E12SlotLayout::SLOT_BYTES : SLOT_BYTES;
+            size_t ssz = is_e12 ? cslot : SLOT_BYTES;
             ram_slot_ptr[idx] = ram_slabs[cur_slab].ptr + (size_t)cur_in_slab * ssz;
             ram_slot_pin[idx] = ram_slabs[cur_slab].pinned ? 1 : 0;
             ram_slot_e12[idx] = is_e12 ? 1 : 0;
             if (++cur_in_slab == ram_slabs[cur_slab].slots) { cur_slab++; cur_in_slab = 0; }
         }
 
-        // 3) Multi-threaded preload of Tier 3 RAM pool (reads E8-16b from .yogo and E8-12b from .e12!)
+        // 3) Multi-threaded preload of Tier 3 RAM pool (reads E8-16b from .yogo and E8-12b/G24 from cold file!)
         if (ram_cap > 0) {
             std::vector<int> ram_idxs;
             ram_idxs.reserve(ram_cap);
             for (int idx : order) if (ram_slot_ptr[idx] != nullptr) ram_idxs.push_back(idx);
 
             std::vector<HANDLE> e12_handles;
-            uint64_t e12_data_off = 4096;
+            uint64_t e12_data_off = cold_e12_data_off;
             if (ram_e12_alloc > 0) {
-                FILE* fe = fopen(opt.cold_e12_path.c_str(), "rb");
-                if (!fe) { fprintf(stderr, "[GLM5] Cannot open cold .e12: %s\n", opt.cold_e12_path.c_str()); return false; }
-                YogoE12Header eh{}; fread(&eh, sizeof(eh), 1, fe); fclose(fe);
-                if (memcmp(eh.magic, "YOGOE12A", 8) != 0) { fprintf(stderr, "[GLM5] Bad magic in %s\n", opt.cold_e12_path.c_str()); return false; }
-                e12_data_off = eh.data_offset;
                 e12_handles.resize(nvme_handles.size());
                 for (auto& h : e12_handles) {
                     h = CreateFileA(opt.cold_e12_path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, flags, NULL);
-                    if (h == INVALID_HANDLE_VALUE) { fprintf(stderr, "[GLM5] Failed opening .e12 handle\n"); return false; }
+                    if (h == INVALID_HANDLE_VALUE) { fprintf(stderr, "[GLM5] Failed opening cold handle\n"); return false; }
                 }
             }
             std::atomic<int> cursor{0};
@@ -1427,12 +1856,12 @@ struct Glm5NextEngine {
                         if (p >= (int)ram_idxs.size()) break;
                         int idx = ram_idxs[p];
                         if (ram_slot_e12[idx]) {
-                            uint64_t off = e12_data_off + (uint64_t)idx * E12SlotLayout::SLOT_BYTES;
+                            uint64_t off = e12_data_off + (uint64_t)idx * cslot;
                             OVERLAPPED ov{};
                             ov.Offset = (DWORD)(off & 0xFFFFFFFFull);
                             ov.OffsetHigh = (DWORD)(off >> 32);
                             DWORD got = 0;
-                            ReadFile(he, ram_slot_ptr[idx], (DWORD)E12SlotLayout::SLOT_BYTES, &got, &ov);
+                            ReadFile(he, ram_slot_ptr[idx], (DWORD)cslot, &got, &ov);
                         } else {
                             read_expert_disk(hf, idx / E, idx % E, ram_slot_ptr[idx]);
                         }
@@ -1448,11 +1877,13 @@ struct Glm5NextEngine {
             for (HANDLE h : e12_handles) if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
         }
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        double load_gb = ((double)(vault_cap + dyn_cap + ram_e16_alloc) * SLOT_BYTES + (double)ram_e12_alloc * E12SlotLayout::SLOT_BYTES) / (1024.0 * 1024.0 * 1024.0);
+        double load_gb = ((double)(vault_cap + dyn_cap + ram_e16_alloc) * SLOT_BYTES + (double)ram_e12_alloc * cslot) / (1024.0 * 1024.0 * 1024.0);
         printf("[GLM5] Preloaded %.2f GiB in %.1fs (%.2f GB/s)\n", load_gb, load_s, load_gb / std::max(load_s, 1e-6));
-        // 7 workers + main thread = 8 physical Zen 3 cores (zero SMT contention on AVX2 + zero WDDM starvation!)
-        int hw_phys = std::max(1, (int)std::thread::hardware_concurrency() / 2);
-        start_io_pool(std::max(1, hw_phys - 1));
+        int hw_log = std::max(2, (int)std::thread::hardware_concurrency());
+        int hw_phys = std::max(1, hw_log / 2);
+        int n_workers = opt.use_pg24 ? std::max(1, hw_log - 2) : std::max(1, hw_phys - 1);
+        if (const char* ew = std::getenv("GLM5_G24_WORKERS")) n_workers = std::max(1, atoi(ew));
+        start_io_pool(n_workers);
         h_exp_bias.resize(L_moe, std::vector<float>(E, 0.0f));
         cudaSetDevice(dev_fast);
         for (int ml = 0; ml < L_moe; ++ml) {
@@ -1467,6 +1898,8 @@ struct Glm5NextEngine {
         int max_pools = opt.max_ctx / idx_kpool + 2;
         cudaSetDevice(dev_fast);
         YOGO_CUDA_CHECK(cudaMalloc(&d_x_hc, (size_t)hc_mult * D * 4));
+        YOGO_CUDA_CHECK(cudaMalloc(&d_grav_prot, sizeof(int32_t)));
+        YOGO_CUDA_CHECK(cudaMemset(d_grav_prot, 0, sizeof(int32_t)));
         YOGO_CUDA_CHECK(cudaMalloc(&d_x_hc_out, (size_t)hc_mult * D * 4));
         YOGO_CUDA_CHECK(cudaMalloc(&d_flat_norm, (size_t)hc_mult * D * 4));
         YOGO_CUDA_CHECK(cudaMalloc(&d_hc_mix, 24 * 4));
@@ -1586,6 +2019,8 @@ struct Glm5NextEngine {
             YOGO_CUDA_CHECK(cudaMallocHost(&h_vault_w_batch,    (size_t)B8 * K_used * 4));
             int max_pairs = B8 * K_used;
             cpu_x16_b.assign((size_t)B8 * D, 0);
+            cpu_x8_b.assign((size_t)B8 * (PG24SlotLayout::GU_KPAD + 16), 0);
+            cpu_xsum_b.assign(B8, 0);
             cpu_xsc_b.assign(B8, 0.0f);
             cpu_g_b.assign((size_t)max_pairs * F_exp, 0.0f);
             cpu_u_b.assign((size_t)max_pairs * F_exp, 0.0f);
@@ -1593,14 +2028,26 @@ struct Glm5NextEngine {
             cpu_a16_b.assign((size_t)max_pairs * F_exp, 0);
             cpu_a_sc_b.assign(max_pairs, 0.0f);
             cpu_d_b.assign((size_t)max_pairs * D, 0.0f);
+            if (opt.use_pg24) pg24_fast_b.alloc(F_exp, D);
         }
+        int cpu_slots = need_spec ? (8 * K_used) : K_used;
         cpu_fwht_tmp.assign(D, 0.0f);
-        cpu_x16.assign(D, 0);
-        cpu_g.assign((size_t)K_used * F_exp, 0.0f);
-        cpu_u.assign((size_t)K_used * F_exp, 0.0f);
-        cpu_a_f32.assign((size_t)K_used * F_exp, 0.0f);
-        cpu_a16.assign((size_t)K_used * F_exp, 0);
-        cpu_a_sc.assign(K_used, 0.0f);
+        cpu_g24_tmp_g.assign(F_exp, 0.0f);
+        cpu_g24_tmp_u.assign(F_exp, 0.0f);
+        cpu_x16.assign(std::max(D, G24SlotLayout::GU_NQ4 * 96), 0);
+        cpu_x8.assign(std::max(G24SlotLayout::GU_NQ4 * 96, PG24SlotLayout::GU_KPAD) + 16, 0);
+        cpu_a8.assign((size_t)cpu_slots * (std::max(G24SlotLayout::DN_NQ4 * 96, PG24SlotLayout::DN_KPAD) + 16), 0);
+        cpu_a_sum.assign(cpu_slots, 0);
+        cpu_g.assign((size_t)cpu_slots * F_exp, 0.0f);
+        cpu_u.assign((size_t)cpu_slots * F_exp, 0.0f);
+        cpu_pg24_tg.assign((size_t)cpu_slots * F_exp, 0.0f);
+        cpu_pg24_tu.assign((size_t)cpu_slots * F_exp, 0.0f);
+        cpu_pg24_ta.assign((size_t)cpu_slots * F_exp, 0.0f);
+        cpu_pg24_tr.assign((size_t)cpu_slots * F_exp, 0.0f);
+        jobs.reserve(1024);
+        cpu_a_f32.assign((size_t)cpu_slots * F_exp, 0.0f);
+        cpu_a16.assign((size_t)cpu_slots * std::max(F_exp, G24SlotLayout::DN_NQ4 * 96), 0);
+        cpu_a_sc.assign(cpu_slots, 0.0f);
         cpu_d.assign((size_t)K_used * D, 0.0f);
         YOGO_CUDA_CHECK(cudaMallocHost(&h_y_cpu_ring, (size_t)PTR_RING * D * 4));
         m_decs.reserve(K_used);
@@ -1636,6 +2083,7 @@ struct Glm5NextEngine {
                 YOGO_CUDA_CHECK(cudaMalloc(&dv_y_batch,  (size_t)8 * D * 4));
                 YOGO_CUDA_CHECK(cudaMalloc(&d_vault_ptrs_batch, (size_t)8 * K_used * sizeof(uint8_t*)));
                 YOGO_CUDA_CHECK(cudaMalloc(&d_vault_w_batch,    (size_t)8 * K_used * 4));
+                if (opt.use_pg24) pg24_vault_b.alloc(F_exp, D);
             }
             init_vault_graphs();
         }
@@ -1647,6 +2095,13 @@ struct Glm5NextEngine {
     std::vector<cudaGraphExec_t> mla_tail_graphs;
     std::vector<cudaGraphExec_t> shexp_graphs;
     bool dense_graphs_ready = false;
+
+    // Per-layer CUDA Graphs for B=2..5 batched dense trunk (cuts B=4 dense+rtr 42 -> ~18 ms!)
+    std::vector<cudaGraphExec_t> kda_pre_b_graphs[6];
+    std::vector<cudaGraphExec_t> mla_pre_b_graphs[6];
+    std::vector<cudaGraphExec_t> mla_tail_b_graphs[6];
+    std::vector<cudaGraphExec_t> shexp_b_graphs[6];
+    bool batch_graphs_ready = false;
 
     void init_dense_graphs() {
         if (std::getenv("GLM5_NO_DENSE_GRAPH") != nullptr) return;
@@ -1708,7 +2163,7 @@ struct Glm5NextEngine {
                 } else {
                     f32_gemv(ly.d_router, d_norm, d_rlogits, E, D);
                     glm5_router_topk8_sigmoid_kernel<<<1, 256, 0, st_fast>>>(
-                        d_rlogits, ly.d_exp_probs_b, d_eids, d_ew, E, K_used, exp_w_scale, exp_w_norm);
+                        d_rlogits, ly.d_exp_probs_b, ly.d_exp_grav_b, d_grav_prot, d_eids, d_ew, E, K_used, exp_w_scale, exp_w_norm);
                     YOGO_CUDA_CHECK(cudaMemcpyAsync(h_eids, d_eids, K_used * 4, cudaMemcpyDeviceToHost, st_fast));
                     YOGO_CUDA_CHECK(cudaMemcpyAsync(h_ew,   d_ew,   K_used * 4, cudaMemcpyDeviceToHost, st_fast));
                     if (dev_vault >= 0 || opt.cpu_ram) {
@@ -1740,7 +2195,7 @@ struct Glm5NextEngine {
                 } else {
                     f32_gemv(ly.d_router, d_norm, d_rlogits, E, D);
                     glm5_router_topk8_sigmoid_kernel<<<1, 256, 0, st_fast>>>(
-                        d_rlogits, ly.d_exp_probs_b, d_eids, d_ew, E, K_used, exp_w_scale, exp_w_norm);
+                        d_rlogits, ly.d_exp_probs_b, ly.d_exp_grav_b, d_grav_prot, d_eids, d_ew, E, K_used, exp_w_scale, exp_w_norm);
                     YOGO_CUDA_CHECK(cudaMemcpyAsync(h_eids, d_eids, K_used * 4, cudaMemcpyDeviceToHost, st_fast));
                     YOGO_CUDA_CHECK(cudaMemcpyAsync(h_ew,   d_ew,   K_used * 4, cudaMemcpyDeviceToHost, st_fast));
                     if (dev_vault >= 0 || opt.cpu_ram) {
@@ -1767,6 +2222,171 @@ struct Glm5NextEngine {
         }
         dense_graphs_ready = true;
         printf("[GLM5] Captured %d per-layer dense CUDA graphs (KDA + MLA-tail + ShExp)\n", L);
+        if (opt.tsd_k > 0 || opt.mtp_k > 0) init_batch_dense_graphs();
+    }
+
+    void init_batch_dense_graphs() {
+        if (std::getenv("GLM5_NO_DENSE_GRAPH") != nullptr) return;
+        cudaSetDevice(dev_fast);
+        cudaStreamSynchronize(st_fast);
+        int kda_cnt = 0;
+        for (int il = 0; il < L; ++il) if (!layers[il].is_mla) kda_cnt++;
+        size_t step_f = (size_t)D_inner * 4 + H;
+        size_t conv_f = (size_t)D_inner * 3;
+        dim3 kda_grid(H, 16), kda_blk(32, 8);
+        for (int B = 2; B <= 5; ++B) {
+            kda_pre_b_graphs[B].assign(L, nullptr);
+            mla_pre_b_graphs[B].assign(L, nullptr);
+            mla_tail_b_graphs[B].assign(L, nullptr);
+            shexp_b_graphs[B].assign(L, nullptr);
+            for (int il = 0; il < L; ++il) {
+                const auto& ly = layers[il];
+                if (!ly.is_mla) {
+                    cudaGraph_t g = nullptr;
+                    YOGO_CUDA_CHECK(cudaStreamBeginCapture(st_fast, cudaStreamCaptureModeGlobal));
+                    glm5_rms_norm_kernel<<<dim3(1, B), 256, 0, st_fast>>>(d_tsd_x_hc, nullptr, d_tsd_flat, hc_mult * D, rms_eps);
+                    last_qxb_ptr = nullptr;
+                    gemm_batch(ly.hc_attn_fn, d_tsd_flat, d_tsd_mix, B);
+                    glm5_hc_mix_sinkhorn_kernel<<<dim3(1, B), 32, 0, st_fast>>>(
+                        d_tsd_mix, ly.d_hc_attn_scale, ly.d_hc_attn_base, d_tsd_pre, d_tsd_post, d_tsd_comb, hc_iters, hc_eps);
+                    glm5_hc_collapse_kernel<<<dim3(D / 256, B), 256, 0, st_fast>>>(d_tsd_x_hc, d_tsd_pre, d_tsd_cur, D);
+                    glm5_rms_norm_kernel<<<dim3(1, B), 256, 0, st_fast>>>(d_tsd_cur, ly.d_attn_norm, d_tsd_norm, D, rms_eps);
+                    last_qxb_ptr = nullptr;
+                    gemm_batch(ly.wq,       d_tsd_norm, d_tsd_q,    B);
+                    gemm_batch(ly.wk,       d_tsd_norm, d_tsd_k,    B);
+                    gemm_batch(ly.wv,       d_tsd_norm, d_tsd_v,    B);
+                    gemm_batch(ly.ssm_f_a,  d_tsd_norm, d_tsd_fa,   B);
+                    gemm_batch(ly.ssm_beta, d_tsd_norm, d_tsd_beta, B);
+                    gemm_batch(ly.ssm_g_a,  d_tsd_norm, d_tsd_ga,   B);
+                    last_qxb_ptr = nullptr;
+                    gemm_batch(ly.ssm_f_b,  d_tsd_fa,   d_tsd_g1,   B);
+                    int ki = kda_idx_map[il];
+                    for (int b = 0; b < B; ++b) {
+                        float* qb = d_tsd_q + (size_t)b * D_inner;
+                        float* kb = d_tsd_k + (size_t)b * D_inner;
+                        float* vb = d_tsd_v + (size_t)b * D_inner;
+                        float* g1b = d_tsd_g1 + (size_t)b * D_inner;
+                        float* betab = d_tsd_beta + (size_t)b * H;
+                        float* ob = d_tsd_o + (size_t)b * D_inner;
+                        glm5_kda_conv_silu_l2_kernel<<<H, D_kda, 0, st_fast>>>(qb, ly.d_conv_q, ly.d_ssm_q_conv, qb, true, 1e-6f);
+                        glm5_kda_conv_silu_l2_kernel<<<H, D_kda, 0, st_fast>>>(kb, ly.d_conv_k, ly.d_ssm_k_conv, kb, true, 1e-6f);
+                        glm5_kda_conv_silu_l2_kernel<<<H, D_kda, 0, st_fast>>>(vb, ly.d_conv_v, ly.d_ssm_v_conv, vb, false, 1e-6f);
+                        glm5_kda_gate_kernel<<<H, D_kda, 0, st_fast>>>(g1b, ly.d_ssm_dt_b, ly.d_ssm_a, betab, g1b, betab, kda_gate_lb);
+                        if (b + 1 < B) {
+                            float* sp = d_tsd_qkv_gb + ((size_t)b * kda_cnt + ki) * step_f;
+                            float* cp = d_tsd_conv + ((size_t)b * kda_cnt + ki) * (3 * conv_f);
+                            glm5_save_kda_step_kernel<<<((int)(conv_f) + 255) / 256, 256, 0, st_fast>>>(
+                                qb, kb, vb, g1b, betab, ly.d_conv_q, ly.d_conv_k, ly.d_conv_v, sp, cp, D_inner, H);
+                        }
+                        glm5_kda_step_kernel<<<kda_grid, kda_blk, 0, st_fast>>>(qb, kb, vb, g1b, betab, ly.d_kda_state, ob);
+                    }
+                    last_qxb_ptr = nullptr;
+                    gemm_batch(ly.ssm_g_b, d_tsd_ga, d_tsd_g1, B);
+                    glm5_kda_out_gate_kernel<<<dim3(H, B), D_kda, 0, st_fast>>>(
+                        d_tsd_o, d_tsd_g1, ly.d_ssm_o_norm, d_tsd_o, rms_eps);
+                    last_qxb_ptr = nullptr;
+                    gemm_batch(ly.wo, d_tsd_o, d_tsd_proj, B);
+                    glm5_hc_post_kernel<<<dim3(D / 256, B), 256, 0, st_fast>>>(
+                        d_tsd_proj, d_tsd_x_hc, d_tsd_post, d_tsd_comb, d_tsd_x_hc_out, D);
+                    glm5_rms_norm_kernel<<<dim3(1, B), 256, 0, st_fast>>>(d_tsd_x_hc_out, nullptr, d_tsd_flat, hc_mult * D, rms_eps);
+                    last_qxb_ptr = nullptr;
+                    gemm_batch(ly.hc_ffn_fn, d_tsd_flat, d_tsd_mix, B);
+                    glm5_hc_mix_sinkhorn_kernel<<<dim3(1, B), 32, 0, st_fast>>>(
+                        d_tsd_mix, ly.d_hc_ffn_scale, ly.d_hc_ffn_base, d_tsd_pre, d_tsd_post, d_tsd_comb, hc_iters, hc_eps);
+                    glm5_hc_collapse_kernel<<<dim3(D / 256, B), 256, 0, st_fast>>>(d_tsd_x_hc_out, d_tsd_pre, d_tsd_cur, D);
+                    glm5_rms_norm_kernel<<<dim3(1, B), 256, 0, st_fast>>>(d_tsd_cur, ly.d_ffn_norm, d_tsd_norm, D, rms_eps);
+                    if (ly.is_dense) {
+                        last_qxb_ptr = nullptr;
+                        gemm_batch(ly.ffn_gate, d_tsd_norm, d_tsd_ff_g, B);
+                        gemm_batch(ly.ffn_up,   d_tsd_norm, d_tsd_ff_u, B);
+                        glm5_swiglu_clamp_kernel<<<(B * D_ff_dense) / 256, 256, 0, st_fast>>>(d_tsd_ff_g, d_tsd_ff_u, d_tsd_ff_a, B * D_ff_dense, clamp_shexp);
+                        last_qxb_ptr = nullptr;
+                        gemm_batch(ly.ffn_down, d_tsd_ff_a, d_tsd_proj, B);
+                        glm5_hc_post_kernel<<<dim3(D / 256, B), 256, 0, st_fast>>>(
+                            d_tsd_proj, d_tsd_x_hc_out, d_tsd_post, d_tsd_comb, d_tsd_x_hc, D);
+                    } else {
+                        f32_gemm_batch(ly.d_router, d_tsd_norm, d_tsd_rlogits, E, D, B);
+                        glm5_router_topk8_sigmoid_kernel<<<dim3(1, B), 256, 0, st_fast>>>(
+                            d_tsd_rlogits, ly.d_exp_probs_b, ly.d_exp_grav_b, d_grav_prot, d_tsd_eids, d_tsd_ew, E, K_used, exp_w_scale, exp_w_norm);
+                        YOGO_CUDA_CHECK(cudaMemcpyAsync(h_tsd_eids, d_tsd_eids, (size_t)B * K_used * 4, cudaMemcpyDeviceToHost, st_fast));
+                        YOGO_CUDA_CHECK(cudaMemcpyAsync(h_tsd_ew,   d_tsd_ew,   (size_t)B * K_used * 4, cudaMemcpyDeviceToHost, st_fast));
+                        YOGO_CUDA_CHECK(cudaMemcpyAsync(h_xn_batch, d_tsd_norm, (size_t)B * D * 4,      cudaMemcpyDeviceToHost, st_fast));
+                    }
+                    YOGO_CUDA_CHECK(cudaStreamEndCapture(st_fast, &g));
+                    YOGO_CUDA_CHECK(cudaGraphInstantiate(&kda_pre_b_graphs[B][il], g, nullptr, nullptr, 0));
+                    cudaGraphDestroy(g);
+                } else {
+                    cudaGraph_t gp = nullptr;
+                    YOGO_CUDA_CHECK(cudaStreamBeginCapture(st_fast, cudaStreamCaptureModeGlobal));
+                    glm5_rms_norm_kernel<<<dim3(1, B), 256, 0, st_fast>>>(d_tsd_x_hc, nullptr, d_tsd_flat, hc_mult * D, rms_eps);
+                    last_qxb_ptr = nullptr;
+                    gemm_batch(ly.hc_attn_fn, d_tsd_flat, d_tsd_mix, B);
+                    glm5_hc_mix_sinkhorn_kernel<<<dim3(1, B), 32, 0, st_fast>>>(
+                        d_tsd_mix, ly.d_hc_attn_scale, ly.d_hc_attn_base, d_tsd_pre, d_tsd_post, d_tsd_comb, hc_iters, hc_eps);
+                    glm5_hc_collapse_kernel<<<dim3(D / 256, B), 256, 0, st_fast>>>(d_tsd_x_hc, d_tsd_pre, d_tsd_cur, D);
+                    glm5_rms_norm_kernel<<<dim3(1, B), 256, 0, st_fast>>>(d_tsd_cur, ly.d_attn_norm, d_tsd_norm, D, rms_eps);
+                    last_qxb_ptr = nullptr;
+                    gemm_batch(ly.wq_a,      d_tsd_norm, d_tsd_qr, B);
+                    gemm_batch(ly.wkv_a_mqa, d_tsd_norm, d_tsd_kv, B);
+                    gemm_batch(ly.idx_k,     d_tsd_norm, d_tsd_ik, B);
+                    gemm_batch(ly.idx_gate,  d_tsd_norm, d_tsd_ig, B);
+                    glm5_rms_norm_kernel<<<dim3(1, B), 256, 0, st_fast>>>(d_tsd_qr, ly.d_q_a_norm, d_tsd_qr, q_lora, rms_eps);
+                    last_qxb_ptr = nullptr;
+                    gemm_batch(ly.wq_b, d_tsd_qr, d_tsd_q, B);
+                    glm5_rms_norm_kernel<<<dim3(1, B), 256, 0, st_fast>>>(d_tsd_kv, ly.d_kv_a_norm, d_tsd_kv, kv_lora, rms_eps);
+                    YOGO_CUDA_CHECK(cudaStreamEndCapture(st_fast, &gp));
+                    YOGO_CUDA_CHECK(cudaGraphInstantiate(&mla_pre_b_graphs[B][il], gp, nullptr, nullptr, 0));
+                    cudaGraphDestroy(gp);
+
+                    cudaGraph_t g = nullptr;
+                    YOGO_CUDA_CHECK(cudaStreamBeginCapture(st_fast, cudaStreamCaptureModeGlobal));
+                    glm5_hc_post_kernel<<<dim3(D / 256, B), 256, 0, st_fast>>>(
+                        d_tsd_proj, d_tsd_x_hc, d_tsd_post, d_tsd_comb, d_tsd_x_hc_out, D);
+                    glm5_rms_norm_kernel<<<dim3(1, B), 256, 0, st_fast>>>(d_tsd_x_hc_out, nullptr, d_tsd_flat, hc_mult * D, rms_eps);
+                    last_qxb_ptr = nullptr;
+                    gemm_batch(ly.hc_ffn_fn, d_tsd_flat, d_tsd_mix, B);
+                    glm5_hc_mix_sinkhorn_kernel<<<dim3(1, B), 32, 0, st_fast>>>(
+                        d_tsd_mix, ly.d_hc_ffn_scale, ly.d_hc_ffn_base, d_tsd_pre, d_tsd_post, d_tsd_comb, hc_iters, hc_eps);
+                    glm5_hc_collapse_kernel<<<dim3(D / 256, B), 256, 0, st_fast>>>(d_tsd_x_hc_out, d_tsd_pre, d_tsd_cur, D);
+                    glm5_rms_norm_kernel<<<dim3(1, B), 256, 0, st_fast>>>(d_tsd_cur, ly.d_ffn_norm, d_tsd_norm, D, rms_eps);
+                    if (ly.is_dense) {
+                        last_qxb_ptr = nullptr;
+                        gemm_batch(ly.ffn_gate, d_tsd_norm, d_tsd_ff_g, B);
+                        gemm_batch(ly.ffn_up,   d_tsd_norm, d_tsd_ff_u, B);
+                        glm5_swiglu_clamp_kernel<<<(B * D_ff_dense) / 256, 256, 0, st_fast>>>(d_tsd_ff_g, d_tsd_ff_u, d_tsd_ff_a, B * D_ff_dense, clamp_shexp);
+                        last_qxb_ptr = nullptr;
+                        gemm_batch(ly.ffn_down, d_tsd_ff_a, d_tsd_proj, B);
+                        glm5_hc_post_kernel<<<dim3(D / 256, B), 256, 0, st_fast>>>(
+                            d_tsd_proj, d_tsd_x_hc_out, d_tsd_post, d_tsd_comb, d_tsd_x_hc, D);
+                    } else {
+                        f32_gemm_batch(ly.d_router, d_tsd_norm, d_tsd_rlogits, E, D, B);
+                        glm5_router_topk8_sigmoid_kernel<<<dim3(1, B), 256, 0, st_fast>>>(
+                            d_tsd_rlogits, ly.d_exp_probs_b, ly.d_exp_grav_b, d_grav_prot, d_tsd_eids, d_tsd_ew, E, K_used, exp_w_scale, exp_w_norm);
+                        YOGO_CUDA_CHECK(cudaMemcpyAsync(h_tsd_eids, d_tsd_eids, (size_t)B * K_used * 4, cudaMemcpyDeviceToHost, st_fast));
+                        YOGO_CUDA_CHECK(cudaMemcpyAsync(h_tsd_ew,   d_tsd_ew,   (size_t)B * K_used * 4, cudaMemcpyDeviceToHost, st_fast));
+                        YOGO_CUDA_CHECK(cudaMemcpyAsync(h_xn_batch, d_tsd_norm, (size_t)B * D * 4,      cudaMemcpyDeviceToHost, st_fast));
+                    }
+                    YOGO_CUDA_CHECK(cudaStreamEndCapture(st_fast, &g));
+                    YOGO_CUDA_CHECK(cudaGraphInstantiate(&mla_tail_b_graphs[B][il], g, nullptr, nullptr, 0));
+                    cudaGraphDestroy(g);
+                }
+                if (!ly.is_dense) {
+                    cudaGraph_t gs = nullptr;
+                    YOGO_CUDA_CHECK(cudaStreamBeginCapture(st_fast, cudaStreamCaptureModeGlobal));
+                    last_qxb_ptr = nullptr;
+                    gemm_batch(ly.sh_gate, d_tsd_norm, d_tsd_ff_g, B);
+                    gemm_batch(ly.sh_up,   d_tsd_norm, d_tsd_ff_u, B);
+                    glm5_swiglu_clamp_kernel<<<(B * F_exp) / 256, 256, 0, st_fast>>>(d_tsd_ff_g, d_tsd_ff_u, d_tsd_ff_a, B * F_exp, clamp_shexp);
+                    last_qxb_ptr = nullptr;
+                    gemm_batch(ly.sh_down, d_tsd_ff_a, d_tsd_proj, B);
+                    YOGO_CUDA_CHECK(cudaStreamEndCapture(st_fast, &gs));
+                    YOGO_CUDA_CHECK(cudaGraphInstantiate(&shexp_b_graphs[B][il], gs, nullptr, nullptr, 0));
+                    cudaGraphDestroy(gs);
+                }
+            }
+        }
+        batch_graphs_ready = true;
+        printf("[GLM5] Captured B=2..5 batched dense CUDA graphs (KDA + MLA-pre + MLA-tail + ShExp)\n");
     }
 
     void reset_state() {
@@ -1824,16 +2444,315 @@ struct Glm5NextEngine {
     bool zero_nvme_mode = false;
     bool enable_sieve = false;
     bool sieve_recording = false;
+    float sieve_gravity = 0.0f; // Selection-only router bias on Prompt-Sieved VRAM experts (unbiased weights!)
+    bool  sieve_prop = false;   // Proportional (Multiplicative) Sieve-Gravity: ex + p * alpha (scale-invariant, zero garbage boost!)
+    int   sieve_protect = 0;    // Specialist-Protected Sieve-Gravity: # of top exact specialists immune to gravity (e.g. 2)
+    int32_t* d_grav_prot = nullptr; // [1] live GPU scalar for sieve_protect (zero CUDA graph rebuild!)
+    float batch_gravity = 0.0f; // Strictly-causal Batch-Consensus Gravity (+delta_batch) on cold experts loaded by t' < t!
+    bool  auto_gravity = false; // Session-Adaptive Closed-Loop Sieve-Gravity (self-tuning per session & GPU VRAM!)
+    float auto_grav_max = 0.11f;// Safe ceiling for closed-loop gravity (strictly below 0.15 instability knee!)
+    float active_gravity = 0.0f;// Live active gravity currently uploaded to d_exp_grav_b
+    bool  session_rec_active = false;
+    std::vector<double> session_hard; // [L_moe * E] per-session decaying expert profile
     std::vector<float> prior_row_norm;
     std::vector<double> sieve_hard;
     std::vector<double> sieve_soft;
+    std::vector<float> live_ema;
+    std::vector<uint16_t> live_hits;
+    float live_ema_scale = 1.0f;
     int route_dump_idx = 0;
     FILE* route_dump_fp = nullptr;
     std::vector<std::vector<float>> h_exp_bias;
 
+    void update_router_gravity(float delta) {
+        if (h_exp_bias.empty()) return;
+        cudaSetDevice(dev_fast);
+        int32_t pk_clean = (delta != 0.0f) ? std::max(0, std::min(K_used, sieve_protect)) : 0;
+        int32_t pk_enc = (delta != 0.0f && sieve_prop) ? (-(pk_clean + 1)) : pk_clean;
+        if (d_grav_prot) YOGO_CUDA_CHECK(cudaMemcpy(d_grav_prot, &pk_enc, sizeof(int32_t), cudaMemcpyHostToDevice));
+        std::vector<float> tmp(E);
+        int n_vram = 0;
+        for (int ml = 0; ml < L_moe; ++ml) {
+            for (int e = 0; e < E; ++e) {
+                int idx = ml * E + e;
+                bool in_vram = (cache.dyn_slot[idx] >= 0 || cache.vault_slot[idx] >= 0 ||
+                                (dyn_e12_cap > 0 && dyn_e12_slot[idx] >= 0) ||
+                                (vault_e12_cap > 0 && vault_e12_slot[idx] >= 0));
+                if (in_vram) n_vram++;
+                tmp[e] = (delta != 0.0f && in_vram) ? delta : 0.0f;
+            }
+            if (layers[ml + (L - L_moe)].d_exp_grav_b) {
+                YOGO_CUDA_CHECK(cudaMemcpy(layers[ml + (L - L_moe)].d_exp_grav_b, tmp.data(), E * 4, cudaMemcpyHostToDevice));
+            }
+        }
+        if (delta != 0.0f) {
+            printf("[SIEVE-GRAV] %s%.3f on %d VRAM experts (Top-%d Exact Specialists Protected)\n",
+                   sieve_prop ? "PROP x(1+" : "+", delta, n_vram, pk_clean);
+            fflush(stdout);
+        }
+    }
+
+    void reset_session_sieve() {
+        session_hard.assign((size_t)L_moe * E, 0.0);
+        session_rec_active = false;
+    }
+
+    void decay_session_sieve(float decay) {
+        if ((int)session_hard.size() != L_moe * E) session_hard.assign((size_t)L_moe * E, 0.0);
+        for (double& v : session_hard) v *= (double)decay;
+    }
+
+    inline void record_session_layer(int ml, const int32_t* eids, const float* ew) {
+        if (!session_rec_active) return;
+        if ((int)session_hard.size() != L_moe * E) session_hard.assign((size_t)L_moe * E, 0.0);
+        float wsum = 0.0f;
+        for (int k = 0; k < K_used; ++k) wsum += ew[k];
+        float inv_ws = 1.0f / std::max(1e-6f, wsum);
+        for (int k = 0; k < K_used; ++k) {
+            session_hard[(size_t)ml * E + eids[k]] += (double)(ew[k] * inv_ws);
+        }
+    }
+
+    float vram_expert_frac() const {
+        int V = dyn_cap + dyn_e12_cap + vault_cap + vault_e12_cap;
+        return (float)V / (float)std::max(1, L_moe * E);
+    }
+
+    void set_live_gravity(float g) {
+        float clamped = std::max(0.0f, std::min(auto_grav_max, g));
+        if (std::fabs(clamped - active_gravity) < 1e-4f) return;
+        active_gravity = clamped;
+        update_router_gravity(active_gravity);
+    }
+
+    // Session-Adaptive Closed-Loop Sieve + Gravity Calibration:
+    // - Rich prompts (>=48 tok): locks on immediately at auto_grav_max (0.11).
+    // - Short prompts (<48 tok): starts gentle (0.03-0.06, zero distortion!) and requests a 24-tok Self-Sieve.
+    // - Self-Sieve / Topic-Shift refresh: blends session_hard (model's own real Rust/Python/etc. syntax!)
+    //   into VRAM over PCIe (~1-2s) and smoothly engages auto_grav_max once locked on!
+    bool apply_auto_sieve(int n_tokens_seen, bool is_self_refresh, int max_nvme_swaps = -1) {
+        if ((int)session_hard.size() != L_moe * E) session_hard.assign((size_t)L_moe * E, 0.0);
+        if (is_self_refresh) {
+            for (int ml = 0; ml < L_moe; ++ml) {
+                double ss = 0.0, sp = 0.0;
+                for (int e = 0; e < E; ++e) {
+                    ss += session_hard[(size_t)ml * E + e];
+                    sp += sieve_hard[(size_t)ml * E + e];
+                }
+                if (ss > 1e-9) {
+                    for (int e = 0; e < E; ++e) {
+                        size_t idx = (size_t)ml * E + e;
+                        double sn = session_hard[idx] / ss;
+                        double pn = (sp > 1e-9) ? (sieve_hard[idx] / sp) : 0.0;
+                        sieve_hard[idx] = 0.72 * sn + 0.28 * pn;
+                    }
+                }
+            }
+        } else {
+            for (int ml = 0; ml < L_moe; ++ml) {
+                double ss = 0.0, sp = 0.0;
+                for (int e = 0; e < E; ++e) {
+                    ss += session_hard[(size_t)ml * E + e];
+                    sp += sieve_hard[(size_t)ml * E + e];
+                }
+                if (sp > 1e-9) {
+                    for (int e = 0; e < E; ++e) {
+                        size_t idx = (size_t)ml * E + e;
+                        double pn = sieve_hard[idx] / sp;
+                        double sn = (ss > 1e-9) ? (session_hard[idx] / ss) : 0.0;
+                        sieve_hard[idx] = (ss > 1e-9) ? (0.75 * pn + 0.25 * sn) : pn;
+                        session_hard[idx] = 0.40 * session_hard[idx] + pn * (double)std::max(1, n_tokens_seen);
+                    }
+                }
+            }
+        }
+        float saved_sg = sieve_gravity;
+        sieve_gravity = 0.0f;
+        apply_prompt_sieve(max_nvme_swaps, is_self_refresh ? 0.70f : 0.55f, is_self_refresh ? 0.15f : 0.25f, 0.15f);
+        sieve_gravity = saved_sg;
+
+        bool need_self_sieve = false;
+        if (is_self_refresh) {
+            active_gravity = auto_grav_max;
+        } else if (n_tokens_seen < 48) {
+            float conf = std::min(1.0f, std::max(0.25f, (float)n_tokens_seen / 56.0f));
+            active_gravity = auto_grav_max * conf;
+            need_self_sieve = true;
+        } else {
+            active_gravity = auto_grav_max;
+        }
+        update_router_gravity(active_gravity);
+        printf("[AUTO-GRAV] %s (tok=%d, f_vram=%.1f%%) -> active_gravity=%.3f%s\n",
+               is_self_refresh ? "Self-Sieve Locked" : "Prompt-Sieve",
+               n_tokens_seen, 100.0f * vram_expert_frac(), active_gravity,
+               need_self_sieve ? " [scheduling 24-tok Self-Sieve]" : " [Regime-II Ready]");
+        fflush(stdout);
+        return need_self_sieve;
+    }
+
+    static bool detect_6gram_repeat(const std::vector<int>& rec) {
+        // Require a 10-token span to appear >= 2 earlier times (3 total occurrences) so normal
+        // code patterns like multiple `assert fn(...)` lines NEVER false-trigger!
+        int n = (int)rec.size();
+        if (n < 30) return false;
+        const int* tail = rec.data() + (n - 10);
+        int hits = 0;
+        for (int i = 0; i <= n - 20; ++i) {
+            if (memcmp(rec.data() + i, tail, 10 * sizeof(int)) == 0) {
+                if (++hits >= 2) return true;
+                i += 9;
+            }
+        }
+        return false;
+    }
+
     void reset_sieve() {
+        active_gravity = 0.0f;
+        update_router_gravity(0.0f);
         std::fill(sieve_hard.begin(), sieve_hard.end(), 0.0);
         std::fill(sieve_soft.begin(), sieve_soft.end(), 0.0);
+        if ((int)live_ema.size() != L_moe * E) live_ema.assign((size_t)L_moe * E, 1.0f / (float)E);
+        else {
+            for (int i = 0; i < L_moe * E; ++i)
+                live_ema[i] = (i < (int)prior_row_norm.size()) ? prior_row_norm[i] : (1.0f / (float)E);
+        }
+        live_hits.assign((size_t)L_moe * E, 0);
+        live_ema_scale = 1.0f;
+    }
+
+    inline void update_live_ema_layer(int ml, const int32_t* eids, const float* ew) {
+        if (opt.async_sieve_cap <= 0) return;
+        if ((int)live_ema.size() != L_moe * E) {
+            live_ema.assign((size_t)L_moe * E, 1.0f / (float)E);
+            live_hits.assign((size_t)L_moe * E, 0);
+        }
+        float wsum = 0.0f;
+        for (int k = 0; k < K_used; ++k) wsum += ew[k];
+        float inv_ws = 0.06f * live_ema_scale / std::max(1e-6f, wsum);
+        for (int k = 0; k < K_used; ++k) {
+            size_t idx = (size_t)ml * E + eids[k];
+            live_ema[idx] += ew[k] * inv_ws;
+            if (live_hits[idx] < 65000) live_hits[idx]++;
+        }
+    }
+
+    // Fast Dual-GPU Parallel 2-Hit EMA VRAM Promotion (portable pinned DMA + 8-thread memcpy!)
+    void run_online_sieve_swaps(int max_swaps) {
+        if (max_swaps <= 0 || (dyn_e12_cap <= 0 && vault_e12_cap <= 0)) return;
+        int total = L_moe * E;
+        if ((int)live_ema.size() != total) return;
+        live_ema_scale *= (1.0f / 0.94f);
+        if (live_ema_scale > 1e12f) {
+            float inv = 1.0f / live_ema_scale;
+            for (int i = 0; i < total; ++i) live_ema[i] *= inv;
+            live_ema_scale = 1.0f;
+        }
+
+        auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::pair<float, int>> cold_top, hot_bot;
+        cold_top.reserve(max_swaps + 1);
+        hot_bot.reserve(max_swaps + 1);
+        for (int idx = 0; idx < total; ++idx) {
+            float sc = live_ema[idx];
+            if (ram_slot_ptr[idx] != nullptr && ram_slot_e12[idx] != 0) {
+                if (live_hits[idx] < 2) continue; // 2-hit admission filter eliminates 1-hit thrashing!
+                if ((int)cold_top.size() < max_swaps) {
+                    cold_top.push_back({sc, idx});
+                    if ((int)cold_top.size() == max_swaps)
+                        std::make_heap(cold_top.begin(), cold_top.end(), [](const auto& a, const auto& b){ return a.first > b.first; });
+                } else if (sc > cold_top.front().first) {
+                    std::pop_heap(cold_top.begin(), cold_top.end(), [](const auto& a, const auto& b){ return a.first > b.first; });
+                    cold_top.back() = {sc, idx};
+                    std::push_heap(cold_top.begin(), cold_top.end(), [](const auto& a, const auto& b){ return a.first > b.first; });
+                }
+            } else if (dyn_e12_slot[idx] >= 0 || vault_e12_slot[idx] >= 0) {
+                if ((int)hot_bot.size() < max_swaps) {
+                    hot_bot.push_back({sc, idx});
+                    if ((int)hot_bot.size() == max_swaps)
+                        std::make_heap(hot_bot.begin(), hot_bot.end(), [](const auto& a, const auto& b){ return a.first < b.first; });
+                } else if (sc < hot_bot.front().first) {
+                    std::pop_heap(hot_bot.begin(), hot_bot.end(), [](const auto& a, const auto& b){ return a.first < b.first; });
+                    hot_bot.back() = {sc, idx};
+                    std::push_heap(hot_bot.begin(), hot_bot.end(), [](const auto& a, const auto& b){ return a.first < b.first; });
+                }
+            }
+        }
+        std::sort(cold_top.begin(), cold_top.end(), [](const auto& a, const auto& b){ return a.first > b.first; });
+        std::sort(hot_bot.begin(), hot_bot.end(), [](const auto& a, const auto& b){ return a.first < b.first; });
+
+        std::vector<std::pair<int,int>> p_g0, p_g1;
+        size_t np = std::min(cold_top.size(), hot_bot.size());
+        for (size_t i = 0; i < np; ++i) {
+            if (cold_top[i].first <= hot_bot[i].first * 1.80f) break; // 1.8x hysteresis prevents steady-state churn!
+            int a = hot_bot[i].second, b = cold_top[i].second;
+            if (dyn_e12_slot[a] >= 0) p_g0.push_back({a, b});
+            else if (vault_e12_slot[a] >= 0 && dev_vault >= 0) p_g1.push_back({a, b});
+        }
+        if (p_g0.empty() && p_g1.empty()) return;
+
+        size_t csz = cold_slot_bytes();
+        uint8_t* ev0_pin = nvme_stage[0];
+        uint8_t* ad0_pin = nvme_stage[1];
+        uint8_t* ev1_pin = nvme_stage[2];
+        uint8_t* ad1_pin = nvme_stage[3];
+        auto par_copy = [&](uint8_t* d0, const uint8_t* s0, bool h0, uint8_t* d1, const uint8_t* s1, bool h1) {
+            jobs.clear();
+            constexpr size_t CH = 4;
+            size_t part = (csz + CH - 1) / CH;
+            if (h0) for (size_t c = 0; c < CH; ++c) {
+                size_t off = c * part, len = std::min(part, csz - off);
+                if (len > 0) { ChunkJob j{}; j.dst = d0 + off; j.src_mem = s0 + off; j.len = (DWORD)len; jobs.push_back(j); }
+            }
+            if (h1) for (size_t c = 0; c < CH; ++c) {
+                size_t off = c * part, len = std::min(part, csz - off);
+                if (len > 0) { ChunkJob j{}; j.dst = d1 + off; j.src_mem = s1 + off; j.len = (DWORD)len; jobs.push_back(j); }
+            }
+            run_io_jobs();
+        };
+        size_t n_iters = std::max(p_g0.size(), p_g1.size());
+        for (size_t i = 0; i < n_iters; ++i) {
+            bool has0 = (i < p_g0.size());
+            bool has1 = (i < p_g1.size());
+            int a0 = has0 ? p_g0[i].first : -1, b0 = has0 ? p_g0[i].second : -1;
+            int a1 = has1 ? p_g1[i].first : -1, b1 = has1 ? p_g1[i].second : -1;
+            uint8_t* vp0 = has0 ? (d_dyn_e12_pool + (size_t)dyn_e12_slot[a0] * csz) : nullptr;
+            uint8_t* rp0 = has0 ? ram_slot_ptr[b0] : nullptr;
+            uint8_t* vp1 = has1 ? (d_vault_e12_pool + (size_t)vault_e12_slot[a1] * csz) : nullptr;
+            uint8_t* rp1 = has1 ? ram_slot_ptr[b1] : nullptr;
+
+            // Phase 1: Portable-pinned async D2H on both GPUs WHILE 8 CPU threads copy RAM -> ad_pin!
+            if (has0) { cudaSetDevice(dev_fast);  YOGO_CUDA_CHECK(cudaMemcpyAsync(ev0_pin, vp0, csz, cudaMemcpyDeviceToHost, st_dma)); }
+            if (has1) { cudaSetDevice(dev_vault); YOGO_CUDA_CHECK(cudaMemcpyAsync(ev1_pin, vp1, csz, cudaMemcpyDeviceToHost, st_vault)); }
+            par_copy(ad0_pin, rp0, has0, ad1_pin, rp1, has1);
+            if (has0) { cudaSetDevice(dev_fast);  YOGO_CUDA_CHECK(cudaStreamSynchronize(st_dma)); }
+            if (has1) { cudaSetDevice(dev_vault); YOGO_CUDA_CHECK(cudaStreamSynchronize(st_vault)); }
+
+            // Phase 2: Portable-pinned async H2D on both GPUs WHILE 8 CPU threads write ev_pin -> RAM!
+            if (has0) { cudaSetDevice(dev_fast);  YOGO_CUDA_CHECK(cudaMemcpyAsync(vp0, ad0_pin, csz, cudaMemcpyHostToDevice, st_dma)); }
+            if (has1) { cudaSetDevice(dev_vault); YOGO_CUDA_CHECK(cudaMemcpyAsync(vp1, ad1_pin, csz, cudaMemcpyHostToDevice, st_vault)); }
+            par_copy(rp0, ev0_pin, has0, rp1, ev1_pin, has1);
+            if (has0) { cudaSetDevice(dev_fast);  YOGO_CUDA_CHECK(cudaStreamSynchronize(st_dma)); }
+            if (has1) { cudaSetDevice(dev_vault); YOGO_CUDA_CHECK(cudaStreamSynchronize(st_vault)); }
+
+            if (has0) {
+                int s0 = dyn_e12_slot[a0];
+                dyn_e12_slot[a0] = -1; dyn_e12_slot[b0] = s0;
+                ram_slot_ptr[a0] = rp0; ram_slot_pin[a0] = 0; ram_slot_e12[a0] = 1;
+                ram_slot_ptr[b0] = nullptr; ram_slot_pin[b0] = 0; ram_slot_e12[b0] = 0;
+                live_hits[a0] = 0;
+                stats.online_swaps++;
+            }
+            if (has1) {
+                int s1 = vault_e12_slot[a1];
+                vault_e12_slot[a1] = -1; vault_e12_slot[b1] = s1;
+                ram_slot_ptr[a1] = rp1; ram_slot_pin[a1] = 0; ram_slot_e12[a1] = 1;
+                ram_slot_ptr[b1] = nullptr; ram_slot_pin[b1] = 0; ram_slot_e12[b1] = 0;
+                live_hits[a1] = 0;
+                stats.online_swaps++;
+            }
+        }
+        cudaSetDevice(dev_fast);
+        stats.swap_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
 
     // Universal Zero-Training Predictive Prompt Sieve:
@@ -1841,7 +2760,7 @@ struct Glm5NextEngine {
     // full E8-16b GPU VRAM via exact 1-to-1 RAM <-> VRAM swapping (0 extra RAM, 0 NVMe during decode!).
     void apply_prompt_sieve(int max_nvme_swaps = -1, float w_hard = 0.55f, float w_soft = 0.25f, float w_prior = 0.20f) {
         if (!enable_sieve) return;
-        int V = dyn_cap + vault_cap + vault_e12_cap;
+        int V = dyn_cap + dyn_e12_cap + vault_cap + vault_e12_cap;
         if (V <= 0) return;
         auto t0 = std::chrono::steady_clock::now();
         int total = L_moe * E;
@@ -1860,18 +2779,21 @@ struct Glm5NextEngine {
                 score[idx] = (float)(w_hard * hn + w_soft * sn + w_prior * pn);
             }
         }
+        live_ema = score;
+        live_hits.assign((size_t)total, 0);
+        live_ema_scale = 1.0f;
         std::vector<int> ord(total);
         std::iota(ord.begin(), ord.end(), 0);
         std::nth_element(ord.begin(), ord.begin() + V, ord.end(), [&](int a, int b) { return score[a] > score[b]; });
         std::vector<uint8_t> want(total, 0);
         for (int i = 0; i < V; ++i) want[ord[i]] = 1;
 
-        // Hybrid GPU 1 E8-12b Sub-Vault fast path: 100% pure PCIe RAM <-> VRAM swaps (0 NVMe, <1s!)
-        if (vault_e12_cap > 0) {
+        // Hybrid GPU 0 + GPU 1 E8-12b Sub-Vault fast path: 100% pure PCIe RAM <-> VRAM swaps (0 NVMe, <1.5s!)
+        if (vault_e12_cap > 0 || dyn_e12_cap > 0) {
             std::vector<int> add16, ev16, add12, ev12;
             for (int idx = 0; idx < total; ++idx) {
                 bool in16 = (cache.dyn_slot[idx] >= 0 || cache.vault_slot[idx] >= 0);
-                bool in12 = (vault_e12_slot[idx] >= 0);
+                bool in12 = (dyn_e12_slot[idx] >= 0 || vault_e12_slot[idx] >= 0);
                 if (want[idx] && !in16 && !in12) {
                     if (ram_slot_ptr[idx] != nullptr && !ram_slot_e12[idx]) add16.push_back(idx);
                     else if (ram_slot_ptr[idx] != nullptr && ram_slot_e12[idx]) add12.push_back(idx);
@@ -1887,7 +2809,11 @@ struct Glm5NextEngine {
                 if (da != db) return da > db;
                 return score[a] < score[b];
             });
-            std::sort(ev12.begin(), ev12.end(), [&](int a, int b) { return score[a] < score[b]; });
+            std::sort(ev12.begin(), ev12.end(), [&](int a, int b) {
+                bool da = (dyn_e12_slot[a] >= 0), db = (dyn_e12_slot[b] >= 0);
+                if (da != db) return da > db; // free fastest GPU 0 E8-12b slots first for hottest incoming experts!
+                return score[a] < score[b];
+            });
 
             cudaSetDevice(dev_fast); cudaStreamSynchronize(st_fast); cudaStreamSynchronize(st_dma);
             if (dev_vault >= 0) { cudaSetDevice(dev_vault); cudaStreamSynchronize(st_vault); }
@@ -1914,24 +2840,31 @@ struct Glm5NextEngine {
                 else        { cache.vault_slot[a] = -1; cache.vault_slot[b] = vslot; }
             }
             size_t m12 = std::min(add12.size(), ev12.size());
-            cudaSetDevice(dev_vault);
+            size_t csz = cold_slot_bytes();
             for (size_t i = 0; i < m12; ++i) {
                 int a = ev12[i], b = add12[i];
-                int vslot = vault_e12_slot[a];
-                uint8_t* vptr = d_vault_e12_pool + (size_t)vslot * E12SlotLayout::SLOT_BYTES;
+                bool is_dyn12 = (dyn_e12_slot[a] >= 0);
+                int vslot = is_dyn12 ? dyn_e12_slot[a] : vault_e12_slot[a];
+                uint8_t* vptr = is_dyn12 ? (d_dyn_e12_pool + (size_t)vslot * csz)
+                                         : (d_vault_e12_pool + (size_t)vslot * csz);
+                int vdev = is_dyn12 ? dev_fast : dev_vault;
                 uint8_t* rptr = ram_slot_ptr[b];
-                memcpy(tmp_ad, rptr, E12SlotLayout::SLOT_BYTES);
-                YOGO_CUDA_CHECK(cudaMemcpy(tmp_ev, vptr, E12SlotLayout::SLOT_BYTES, cudaMemcpyDeviceToHost));
-                YOGO_CUDA_CHECK(cudaMemcpy(vptr, tmp_ad, E12SlotLayout::SLOT_BYTES, cudaMemcpyHostToDevice));
-                memcpy(rptr, tmp_ev, E12SlotLayout::SLOT_BYTES);
+                memcpy(tmp_ad, rptr, csz);
+                cudaSetDevice(vdev);
+                YOGO_CUDA_CHECK(cudaMemcpy(tmp_ev, vptr, csz, cudaMemcpyDeviceToHost));
+                YOGO_CUDA_CHECK(cudaMemcpy(vptr, tmp_ad, csz, cudaMemcpyHostToDevice));
+                memcpy(rptr, tmp_ev, csz);
                 ram_slot_ptr[a] = rptr; ram_slot_pin[a] = 0; ram_slot_e12[a] = 1;
                 ram_slot_ptr[b] = nullptr; ram_slot_pin[b] = 0; ram_slot_e12[b] = 0;
-                vault_e12_slot[a] = -1; vault_e12_slot[b] = vslot;
+                if (is_dyn12) { dyn_e12_slot[a] = -1; dyn_e12_slot[b] = vslot; }
+                else          { vault_e12_slot[a] = -1; vault_e12_slot[b] = vslot; }
             }
             cudaSetDevice(dev_fast);
+            if (sieve_gravity != 0.0f) update_router_gravity(sieve_gravity);
             double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            printf("[SIEVE-PCIe] Carved %zu/%d VRAM experts (%zu E16-PCIe + %zu E12-PCIe, 0 NVMe!) in %.2fs\n",
-                   m16 + m12, V, m16, m12, dt_s);
+            printf("[SIEVE-PCIe] Carved %zu/%d VRAM experts (%zu E16-PCIe + %zu %s-PCIe, 0 NVMe!) in %.2fs%s\n",
+                   m16 + m12, V, m16, m12, opt.use_pg24 ? "PG24" : (opt.use_g24 ? "G24" : "E12"), dt_s,
+                   sieve_gravity != 0.0f ? " [+SieveGravity]" : "");
             fflush(stdout);
             return;
         }
@@ -2071,8 +3004,11 @@ struct Glm5NextEngine {
     bool vram_only_draft = false;
     bool vram_only_renorm = true;
     bool tsd_gpu0_draft = false; // If true during TSD draft, skip GPU 1 Vault too (zero 3060 sync!)
+    bool rdte_renorm = false;    // If true: rescale surviving hot+cold weights back to w_sum when rdte drops cold experts!
     float rdte_nvme_tau = 0.0f; // >0: skip Tier-4 NVMe expert if w_k/sum_w < tau (ZERO renorm, exp25 law!)
     float rdte_ram_tau = 0.0f;  // >0: skip Tier-3 RAM expert if w_k/sum_w < tau (ZERO renorm!)
+    float pg24_tau2 = 0.0f;     // >0: P-G24 progressive downgrade to 2P (1.00 bpw) if w_frac < pg24_tau2
+    float pg24_tau1 = 0.0f;     // >0: P-G24 progressive downgrade to 1P (0.50 bpw) if w_frac < pg24_tau1
     float last_margin = 0.0f;
     float last_top1_prob = 0.0f;
     float last_cold_w_frac = 0.0f;
@@ -2081,6 +3017,10 @@ struct Glm5NextEngine {
     float last_max_layer_cold_w = 0.0f;
     float last_top_val[32] = {0};
     int32_t last_top_id[32] = {0};
+    float last_mtp_top_val[32] = {0};
+    int32_t last_mtp_top_id[32] = {0};
+    float last_batch_top_val[8][32] = {{0}};
+    int32_t last_batch_top_id[8][32] = {{0}};
     std::vector<float> h_logits_ppl;
 
     // Exact log-softmax NLL for true next token (used by --ppl / --ppl-sweep benchmarks)
@@ -2136,7 +3076,7 @@ struct Glm5NextEngine {
         print_stat("emb", d_cur, D);
 
         std::vector<ExpertDecision> decs;
-        std::vector<int> t1_slots, t2_slots, t3_ram_idx, t3_nvme_idx;
+        std::vector<int> t1_slots, t2_slots, t3_ram_idx, t3_ram_np, t3_nvme_idx;
         std::vector<float> t1_w, t2_w, t3_ram_w, t3_nvme_w;
 
         const bool test_la = (std::getenv("GLM5_LOOKAHEAD") != nullptr && pos >= 2);
@@ -2314,7 +3254,7 @@ struct Glm5NextEngine {
                 e_start();
                 f32_gemv(ly.d_router, d_norm, d_rlogits, E, D);
                 glm5_router_topk8_sigmoid_kernel<<<1, 256, 0, st_fast>>>(
-                    d_rlogits, ly.d_exp_probs_b, d_eids, d_ew, E, K_used, exp_w_scale, exp_w_norm);
+                    d_rlogits, ly.d_exp_probs_b, ly.d_exp_grav_b, d_grav_prot, d_eids, d_ew, E, K_used, exp_w_scale, exp_w_norm);
                 YOGO_CUDA_CHECK(cudaMemcpyAsync(h_eids, d_eids, K_used * 4, cudaMemcpyDeviceToHost, st_fast));
                 YOGO_CUDA_CHECK(cudaMemcpyAsync(h_ew,   d_ew,   K_used * 4, cudaMemcpyDeviceToHost, st_fast));
                 if (dev_vault >= 0 || opt.cpu_ram) {
@@ -2389,11 +3329,16 @@ struct Glm5NextEngine {
 
                 // --- MoE Tiered Dispatch ---
                 auto t_m0 = std::chrono::steady_clock::now();
+                if (!sieve_recording && !vram_only_draft) {
+                    update_live_ema_layer(ml, h_eids, h_ew);
+                    record_session_layer(ml, h_eids, h_ew);
+                }
                 cache.route_layer(ml, h_eids, h_ew, K_used, decs);
                 t1_slots.clear(); t1_w.clear();
                 m_t1_e12_slots.clear(); m_t1_e12_w.clear();
                 t2_slots.clear(); t2_w.clear();
-                t3_ram_idx.clear(); t3_ram_w.clear();
+                m_t2_e12_slots.clear(); m_t2_e12_w.clear();
+                t3_ram_idx.clear(); t3_ram_np.clear(); t3_ram_w.clear();
                 t3_nvme_idx.clear(); t3_nvme_w.clear();
 
                 float layer_w_sum = 0.0f;
@@ -2418,6 +3363,10 @@ struct Glm5NextEngine {
                         t2_slots.push_back(decs[k].slot);
                         t2_w.push_back(h_ew[k]);
                         stats.hits_dyn++;
+                    } else if (dyn_e12_cap > 0 && dyn_e12_slot[idx] >= 0) {
+                        m_t2_e12_slots.push_back(dyn_e12_slot[idx]);
+                        m_t2_e12_w.push_back(h_ew[k]);
+                        stats.hits_dyn++;
                     } else if (vault_e12_cap > 0 && vault_e12_slot[idx] >= 0 && dev_vault >= 0) {
                         m_t1_e12_slots.push_back(vault_e12_slot[idx]);
                         m_t1_e12_w.push_back(h_ew[k]);
@@ -2432,6 +3381,10 @@ struct Glm5NextEngine {
                                 stats.skipped_corg++;
                             } else {
                                 t3_ram_idx.push_back(idx);
+                                int np = sieve_recording ? 3
+                                       : ((pg24_tau1 > 0.0f && w_frac < pg24_tau1) ? 1
+                                       : ((pg24_tau2 > 0.0f && w_frac < pg24_tau2) ? 2 : 3));
+                                t3_ram_np.push_back(np);
                                 t3_ram_w.push_back(h_ew[k]);
                                 stats.misses_ram++;
                             }
@@ -2458,6 +3411,23 @@ struct Glm5NextEngine {
                         for (float& w : t1_w) w *= scale;
                         for (float& w : t2_w) w *= scale;
                     }
+                } else if (!vram_only_draft && rdte_renorm && (rdte_ram_tau > 0.0f || rdte_nvme_tau > 0.0f)) {
+                    float kept_sum = 0.0f;
+                    for (float w : t1_w) kept_sum += w;
+                    for (float w : m_t1_e12_w) kept_sum += w;
+                    for (float w : t2_w) kept_sum += w;
+                    for (float w : m_t2_e12_w) kept_sum += w;
+                    for (float w : t3_ram_w) kept_sum += w;
+                    for (float w : t3_nvme_w) kept_sum += w;
+                    if (kept_sum > 1e-4f && kept_sum < exp_w_scale) {
+                        float scale = std::min(2.5f, exp_w_scale / kept_sum);
+                        for (float& w : t1_w) w *= scale;
+                        for (float& w : m_t1_e12_w) w *= scale;
+                        for (float& w : t2_w) w *= scale;
+                        for (float& w : m_t2_e12_w) w *= scale;
+                        for (float& w : t3_ram_w) w *= scale;
+                        for (float& w : t3_nvme_w) w *= scale;
+                    }
                 }
 
                 // 1) Kick off Tier-1 Vault hits on GPU 1 (RTX 3060) IMMEDIATELY (h_xn_pin is already in RAM -> 0 extra sync!)
@@ -2469,15 +3439,16 @@ struct Glm5NextEngine {
                 int n1_tot = n1 + n1_12;
                 int n_ram_cpu = (opt.cpu_ram && !t3_ram_idx.empty()) ? (int)t3_ram_idx.size() : 0;
                 if (n1_tot > 0 && dev_vault >= 0) {
+                    size_t csz = cold_slot_bytes();
                     for (int i = 0; i < n1; ++i) {
                         h_vault_ptrs_g[i] = d_vault_pool + (size_t)t1_slots[i] * SLOT_BYTES;
                         h_vault_w_g[i] = t1_w[i];
                     }
                     for (int i = 0; i < n1_12; ++i) {
-                        h_vault_ptrs_g[n1 + i] = d_vault_e12_pool + (size_t)m_t1_e12_slots[i] * E12SlotLayout::SLOT_BYTES;
+                        h_vault_ptrs_g[n1 + i] = d_vault_e12_pool + (size_t)m_t1_e12_slots[i] * csz;
                         h_vault_w_g[n1 + i] = m_t1_e12_w[i];
                     }
-                    launch_vault_hybrid_async(n1, n1_12);
+                    launch_vault_hybrid_async(n1, n1_12, ml);
                 }
 
                 // 2) Stage non-CPU RAM misses (only if --no-cpu-ram) & collect Tier-2 dyn hits
@@ -2527,49 +3498,89 @@ struct Glm5NextEngine {
 
                 // 3b) If --cpu-ram: run Tier-3 RAM gate+up IN-PLACE (AVX2!) CONCURRENT with GPU 0 + GPU 1!
                 float cpu_xsc = 0.0f;
+                int n_fast_12 = (int)m_t2_e12_slots.size();
                 bool fast_launched_early = false;
                 if (n_ram_cpu > 0) {
                     auto t_mp0 = std::chrono::steady_clock::now();
-                    // Overlap GPU 0 Tier-1 hot experts (n_fast) with CPU AVX2 RAM compute when 0 NVMe!
-                    if (n_fast > 0 && t3_nvme_idx.empty()) {
-                        YOGO_CUDA_CHECK(cudaMemcpyAsync(d_fast_ptrs, hp_fast, n_fast * sizeof(uint8_t*), cudaMemcpyHostToDevice, st_fast));
-                        YOGO_CUDA_CHECK(cudaMemcpyAsync(d_fast_w, hw_fast, n_fast * 4, cudaMemcpyHostToDevice, st_fast));
-                        e8_fwht_quant_kernel<<<1, 256, (D + 8) * 4, st_fast>>>(d_norm, d_e8_xi8, d_e8_xsc, D);
+                    // Overlap GPU 0 Tier-1 hot experts (E16 + E12/G24) with CPU AVX2 RAM compute when 0 NVMe!
+                    if ((n_fast + n_fast_12) > 0 && t3_nvme_idx.empty()) {
+                        size_t csz = cold_slot_bytes();
+                        for (int i = 0; i < n_fast_12; ++i) {
+                            hp_fast[n_fast + i] = d_dyn_e12_pool + (size_t)m_t2_e12_slots[i] * csz;
+                            hw_fast[n_fast + i] = m_t2_e12_w[i];
+                        }
                         e_start();
-                        int smem_g = (D / 4) * 4 + 512 * 8;
-                        int smem_d = (F_exp / 4) * 4 + 512 * 8;
-                        glm5_e8_gemv_ptrs_kernel<<<dim3((F_exp + 15) / 16, n_fast), 128, smem_g, st_fast>>>(
-                            d_e8_xi8, d_e8_xsc, d_fast_ptrs, Q_GATE_OFF, S_GATE_OFF, d_e8_g, F_exp, D, 1);
-                        glm5_e8_gemv_ptrs_kernel<<<dim3((F_exp + 15) / 16, n_fast), 128, smem_g, st_fast>>>(
-                            d_e8_xi8, d_e8_xsc, d_fast_ptrs, Q_UP_OFF, S_UP_OFF, d_e8_u, F_exp, D, 1);
-                        glm5_swiglu_clamp_kernel<<<(n_fast * F_exp) / 256, 256, 0, st_fast>>>(d_e8_g, d_e8_u, d_e8_g, n_fast * F_exp, clamp_exp);
-                        e8_fwht_quant_kernel<<<n_fast, 256, (F_exp + 8) * 4, st_fast>>>(d_e8_g, d_e8_xi8, d_e8_xsc, F_exp);
-                        glm5_e8_gemv_ptrs_kernel<<<dim3((D + 15) / 16, n_fast), 128, smem_d, st_fast>>>(
-                            d_e8_xi8, d_e8_xsc, d_fast_ptrs, Q_DOWN_OFF, S_DOWN_OFF, d_e8_d, D, F_exp, n_fast);
-                        glm5_moe_weighted_add_kernel<<<D / 256, 256, 0, st_fast>>>(d_e8_d, d_fast_w, d_moe_out, n_fast, D, false);
+                        launch_fast_hybrid_moe(hp_fast, hw_fast, n_fast, n_fast_12, ml);
                         e_stop(emoe);
                         cudaStreamQuery(st_fast); // Force immediate WDDM flush to RTX 3080 Ti before CPU AVX2!
                         fast_launched_early = true;
                     }
-                    cpu_fwht_quant_i16(h_xn_pin, cpu_fwht_tmp.data(), cpu_x16.data(), cpu_xsc, D);
-                    if (moe_prof) mp_xn += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_mp0).count();
-                    constexpr int RCHUNK = 512;
-                    for (int i = 0; i < n_ram_cpu; ++i) {
-                        int ridx = t3_ram_idx[i];
-                        const uint8_t* bp = ram_slot_ptr[ridx];
-                        bool e12 = (ram_slot_e12[ridx] != 0);
-                        size_t q_up_o = e12 ? E12SlotLayout::Q_UP_OFF : Q_UP_OFF;
-                        size_t s_g_o  = e12 ? E12SlotLayout::S_GATE_OFF : S_GATE_OFF;
-                        size_t s_u_o  = e12 ? E12SlotLayout::S_UP_OFF : S_UP_OFF;
-                        const uint16_t* qg = reinterpret_cast<const uint16_t*>(bp);
-                        const uint16_t* sg = reinterpret_cast<const uint16_t*>(bp + s_g_o);
-                        const uint16_t* qu = reinterpret_cast<const uint16_t*>(bp + q_up_o);
-                        const uint16_t* su = reinterpret_cast<const uint16_t*>(bp + s_u_o);
-                        for (int r0 = 0; r0 < F_exp; r0 += RCHUNK) {
-                            int r1 = std::min(F_exp, r0 + RCHUNK);
-                            ChunkJob jg{}; jg.kind = 1; jg.is_e12 = e12; jg.q_ptr = qg; jg.s_ptr = sg; jg.x16_ptr = cpu_x16.data(); jg.y_ptr = cpu_g.data() + (size_t)i * F_exp; jg.xsc = cpu_xsc; jg.K = D; jg.r0 = r0; jg.r1 = r1;
-                            ChunkJob ju{}; ju.kind = 1; ju.is_e12 = e12; ju.q_ptr = qu; ju.s_ptr = su; ju.x16_ptr = cpu_x16.data(); ju.y_ptr = cpu_u.data() + (size_t)i * F_exp; ju.xsc = cpu_xsc; ju.K = D; ju.r0 = r0; ju.r1 = r1;
-                            jobs.push_back(jg); jobs.push_back(ju);
+                    if (opt.use_pg24) {
+                        cpu_fwht256_vec_pre(h_xn_pin, cpu_fwht_tmp.data(), D, g24_cpu().sign_r_gu[ml], true);
+                        cpu_g24_quant_x_i8(cpu_fwht_tmp.data(), D, cpu_x8.data(), PG24SlotLayout::GU_KPAD + 16, cpu_xsc, cpu_x_sum);
+                        if (moe_prof) mp_xn += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_mp0).count();
+                        int RCHUNK = (n_ram_cpu == 1) ? 128 : 256;
+                        for (int i = 0; i < n_ram_cpu; ++i) {
+                            const uint8_t* bp = ram_slot_ptr[t3_ram_idx[i]];
+                            const uint8_t* bg = bp + PG24SlotLayout::GATE_OFF;
+                            const uint8_t* bu = bp + PG24SlotLayout::UP_OFF;
+                            int np = t3_ram_np[i];
+                            for (int r0 = 0; r0 < F_exp; r0 += RCHUNK) {
+                                int r1 = std::min(F_exp, r0 + RCHUNK);
+                                ChunkJob jg{}; jg.kind = 5; jg.src_mem = bg;
+                                jg.pg24_psz = PG24SlotLayout::GU_PLANE_SZ; jg.pg24_sc_off = PG24SlotLayout::GU_SC_OFF; jg.pg24_np = np;
+                                jg.g24_x8 = cpu_x8.data(); jg.g24_xsum = cpu_x_sum; jg.y_ptr = cpu_g.data() + (size_t)i * F_exp;
+                                jg.xsc = cpu_xsc; jg.r0 = r0; jg.r1 = r1; jg.g24_nq4 = PG24SlotLayout::GU_NOCT;
+                                ChunkJob ju{}; ju.kind = 5; ju.src_mem = bu;
+                                ju.pg24_psz = PG24SlotLayout::GU_PLANE_SZ; ju.pg24_sc_off = PG24SlotLayout::GU_SC_OFF; ju.pg24_np = np;
+                                ju.g24_x8 = cpu_x8.data(); ju.g24_xsum = cpu_x_sum; ju.y_ptr = cpu_u.data() + (size_t)i * F_exp;
+                                ju.xsc = cpu_xsc; ju.r0 = r0; ju.r1 = r1; ju.g24_nq4 = PG24SlotLayout::GU_NOCT;
+                                jobs.push_back(jg); jobs.push_back(ju);
+                            }
+                        }
+                    } else if (opt.use_g24) {
+                        cpu_fwht256_vec_pre(h_xn_pin, cpu_fwht_tmp.data(), D, g24_cpu().sign_r_gu[ml], true);
+                        cpu_g24_quant_x_i8(cpu_fwht_tmp.data(), D, cpu_x8.data(), G24SlotLayout::GU_NQ4 * 96 + 16, cpu_xsc, cpu_x_sum);
+                        if (moe_prof) mp_xn += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_mp0).count();
+                        constexpr int RCHUNK = 256;
+                        for (int i = 0; i < n_ram_cpu; ++i) {
+                            const uint8_t* bp = ram_slot_ptr[t3_ram_idx[i]];
+                            const uint8_t* bg = bp + G24SlotLayout::GATE_OFF;
+                            const uint8_t* bu = bp + G24SlotLayout::UP_OFF;
+                            for (int r0 = 0; r0 < F_exp; r0 += RCHUNK) {
+                                int r1 = std::min(F_exp, r0 + RCHUNK);
+                                ChunkJob jg{}; jg.kind = 4; jg.q_ptr = reinterpret_cast<const uint16_t*>(bg);
+                                jg.g24_hi = bg + G24SlotLayout::GU_HI_OFF; jg.s_ptr = reinterpret_cast<const uint16_t*>(bg + G24SlotLayout::GU_SC_OFF);
+                                jg.g24_x8 = cpu_x8.data(); jg.g24_xsum = cpu_x_sum; jg.y_ptr = cpu_g.data() + (size_t)i * F_exp;
+                                jg.xsc = cpu_xsc; jg.r0 = r0; jg.r1 = r1; jg.g24_nq4 = G24SlotLayout::GU_NQ4;
+                                ChunkJob ju{}; ju.kind = 4; ju.q_ptr = reinterpret_cast<const uint16_t*>(bu);
+                                ju.g24_hi = bu + G24SlotLayout::GU_HI_OFF; ju.s_ptr = reinterpret_cast<const uint16_t*>(bu + G24SlotLayout::GU_SC_OFF);
+                                ju.g24_x8 = cpu_x8.data(); ju.g24_xsum = cpu_x_sum; ju.y_ptr = cpu_u.data() + (size_t)i * F_exp;
+                                ju.xsc = cpu_xsc; ju.r0 = r0; ju.r1 = r1; ju.g24_nq4 = G24SlotLayout::GU_NQ4;
+                                jobs.push_back(jg); jobs.push_back(ju);
+                            }
+                        }
+                    } else {
+                        cpu_fwht_quant_i16(h_xn_pin, cpu_fwht_tmp.data(), cpu_x16.data(), cpu_xsc, D);
+                        if (moe_prof) mp_xn += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_mp0).count();
+                        constexpr int RCHUNK = 512;
+                        for (int i = 0; i < n_ram_cpu; ++i) {
+                            int ridx = t3_ram_idx[i];
+                            const uint8_t* bp = ram_slot_ptr[ridx];
+                            bool e12 = (ram_slot_e12[ridx] != 0);
+                            size_t q_up_o = e12 ? E12SlotLayout::Q_UP_OFF : Q_UP_OFF;
+                            size_t s_g_o  = e12 ? E12SlotLayout::S_GATE_OFF : S_GATE_OFF;
+                            size_t s_u_o  = e12 ? E12SlotLayout::S_UP_OFF : S_UP_OFF;
+                            const uint16_t* qg = reinterpret_cast<const uint16_t*>(bp);
+                            const uint16_t* sg = reinterpret_cast<const uint16_t*>(bp + s_g_o);
+                            const uint16_t* qu = reinterpret_cast<const uint16_t*>(bp + q_up_o);
+                            const uint16_t* su = reinterpret_cast<const uint16_t*>(bp + s_u_o);
+                            for (int r0 = 0; r0 < F_exp; r0 += RCHUNK) {
+                                int r1 = std::min(F_exp, r0 + RCHUNK);
+                                ChunkJob jg{}; jg.kind = 1; jg.is_e12 = e12; jg.q_ptr = qg; jg.s_ptr = sg; jg.x16_ptr = cpu_x16.data(); jg.y_ptr = cpu_g.data() + (size_t)i * F_exp; jg.xsc = cpu_xsc; jg.K = D; jg.r0 = r0; jg.r1 = r1;
+                                ChunkJob ju{}; ju.kind = 1; ju.is_e12 = e12; ju.q_ptr = qu; ju.s_ptr = su; ju.x16_ptr = cpu_x16.data(); ju.y_ptr = cpu_u.data() + (size_t)i * F_exp; ju.xsc = cpu_xsc; ju.K = D; ju.r0 = r0; ju.r1 = r1;
+                                jobs.push_back(jg); jobs.push_back(ju);
+                            }
                         }
                     }
                 } else if (!jobs.empty()) {
@@ -2628,62 +3639,153 @@ struct Glm5NextEngine {
                 // 4b) Run Tier-3 RAM swiglu + fwht + down IN-PLACE on AVX2 (while GPU 0 DMA's NVMe & runs t2+t3_nvme!)
                 float* h_y_cpu = h_y_cpu_ring + (size_t)pr_slot * D;
                 if (n_ram_cpu > 0) {
-                    for (int i = 0; i < n_ram_cpu; ++i) {
-                        cpu_swiglu_clamp(cpu_g.data() + (size_t)i * F_exp, cpu_u.data() + (size_t)i * F_exp,
-                                         cpu_a_f32.data() + (size_t)i * F_exp, F_exp, clamp_exp);
-                        cpu_fwht_quant_i16(cpu_a_f32.data() + (size_t)i * F_exp, cpu_fwht_tmp.data(),
-                                           cpu_a16.data() + (size_t)i * F_exp, cpu_a_sc[i], F_exp);
-                    }
-                    constexpr int RCHUNK = 512;
-                    for (int i = 0; i < n_ram_cpu; ++i) {
-                        int ridx = t3_ram_idx[i];
-                        const uint8_t* bp = ram_slot_ptr[ridx];
-                        bool e12 = (ram_slot_e12[ridx] != 0);
-                        size_t q_d_o = e12 ? E12SlotLayout::Q_DOWN_OFF : Q_DOWN_OFF;
-                        size_t s_d_o = e12 ? E12SlotLayout::S_DOWN_OFF : S_DOWN_OFF;
-                        const uint16_t* qd = reinterpret_cast<const uint16_t*>(bp + q_d_o);
-                        const uint16_t* sd = reinterpret_cast<const uint16_t*>(bp + s_d_o);
-                        for (int r0 = 0; r0 < D; r0 += RCHUNK) {
-                            int r1 = std::min(D, r0 + RCHUNK);
-                            ChunkJob jd{}; jd.kind = 1; jd.is_e12 = e12; jd.q_ptr = qd; jd.s_ptr = sd;
-                            jd.x16_ptr = cpu_a16.data() + (size_t)i * F_exp;
-                            jd.y_ptr = cpu_d.data() + (size_t)i * D;
-                            jd.xsc = cpu_a_sc[i]; jd.K = F_exp; jd.r0 = r0; jd.r1 = r1;
-                            jobs.push_back(jd);
+                    if (opt.use_pg24) {
+                        constexpr int DN_STRIDE = PG24SlotLayout::DN_KPAD + 16;
+                        const auto& gt = g24_cpu();
+                        if (n_ram_cpu > 1 && !g24_clip_prod()) {
+                            for (int i = 0; i < n_ram_cpu; ++i) {
+                                ChunkJob jm{}; jm.kind = 6; jm.mid_ml = ml; jm.mid_slot = i;
+                                jobs.push_back(jm);
+                            }
+                            run_io_jobs();
+                        } else {
+                            bool cprod = g24_clip_prod();
+                            for (int i = 0; i < n_ram_cpu; ++i) {
+                                cpu_fwht256_vec_pre(cpu_g.data() + (size_t)i * F_exp, cpu_g24_tmp_g.data(), F_exp, gt.sign_c_g[ml], false);
+                                cpu_fwht256_vec_pre(cpu_u.data() + (size_t)i * F_exp, cpu_g24_tmp_u.data(), F_exp, gt.sign_c_u[ml], false);
+                                if (cprod) {
+                                    float* dst = cpu_a_f32.data() + (size_t)i * F_exp;
+                                    for (int j = 0; j < F_exp; ++j) {
+                                        float g = cpu_g24_tmp_g[j], u = cpu_g24_tmp_u[j];
+                                        float a = (g / (1.0f + expf(-g))) * u;
+                                        if (clamp_exp > 0.0f) a = std::max(-clamp_exp, std::min(clamp_exp, a));
+                                        dst[j] = a;
+                                    }
+                                } else {
+                                    cpu_swiglu_clamp(cpu_g24_tmp_g.data(), cpu_g24_tmp_u.data(), cpu_a_f32.data() + (size_t)i * F_exp, F_exp, clamp_exp);
+                                }
+                                cpu_fwht256_vec_pre(cpu_a_f32.data() + (size_t)i * F_exp, cpu_fwht_tmp.data(), F_exp, gt.sign_r_dn[ml], true);
+                                cpu_g24_quant_x_i8(cpu_fwht_tmp.data(), F_exp, cpu_a8.data() + (size_t)i * DN_STRIDE, DN_STRIDE, cpu_a_sc[i], cpu_a_sum[i]);
+                            }
                         }
-                    }
-                    auto t_mp2 = std::chrono::steady_clock::now();
-                    run_io_jobs();
-                    if (moe_prof) mp_cdn += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_mp2).count();
-                    memset(h_y_cpu, 0, D * 4);
-                    for (int i = 0; i < n_ram_cpu; ++i) {
-                        float wi = t3_ram_w[i];
-                        const float* src = cpu_d.data() + (size_t)i * D;
-                        for (int j = 0; j < D; ++j) h_y_cpu[j] += wi * src[j];
+                        int RCHUNK = (n_ram_cpu == 1) ? 256 : 512;
+                        for (int i = 0; i < n_ram_cpu; ++i) {
+                            const uint8_t* bd = ram_slot_ptr[t3_ram_idx[i]] + PG24SlotLayout::DOWN_OFF;
+                            int np = t3_ram_np[i];
+                            for (int r0 = 0; r0 < D; r0 += RCHUNK) {
+                                int r1 = std::min(D, r0 + RCHUNK);
+                                ChunkJob jd{}; jd.kind = 5; jd.src_mem = bd;
+                                jd.pg24_psz = PG24SlotLayout::DN_PLANE_SZ; jd.pg24_sc_off = PG24SlotLayout::DN_SC_OFF; jd.pg24_np = np;
+                                jd.g24_x8 = cpu_a8.data() + (size_t)i * DN_STRIDE; jd.g24_xsum = cpu_a_sum[i];
+                                jd.y_ptr = cpu_d.data() + (size_t)i * D;
+                                jd.xsc = cpu_a_sc[i]; jd.r0 = r0; jd.r1 = r1; jd.g24_nq4 = PG24SlotLayout::DN_NOCT;
+                                jobs.push_back(jd);
+                            }
+                        }
+                        auto t_mp2 = std::chrono::steady_clock::now();
+                        run_io_jobs();
+                        if (moe_prof) mp_cdn += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_mp2).count();
+                        memset(cpu_fwht_tmp.data(), 0, D * 4);
+                        for (int i = 0; i < n_ram_cpu; ++i) {
+                            float wi = t3_ram_w[i];
+                            const float* src = cpu_d.data() + (size_t)i * D;
+                            for (int j = 0; j < D; ++j) cpu_fwht_tmp[j] += wi * src[j];
+                        }
+                        cpu_fwht256_vec_pre(cpu_fwht_tmp.data(), h_y_cpu, D, gt.sign_c_dn[ml], false);
+                    } else if (opt.use_g24) {
+                        constexpr int DN_STRIDE = G24SlotLayout::DN_NQ4 * 96 + 16;
+                        const auto& gt = g24_cpu();
+                        bool cprod = g24_clip_prod();
+                        for (int i = 0; i < n_ram_cpu; ++i) {
+                            cpu_fwht256_vec_pre(cpu_g.data() + (size_t)i * F_exp, cpu_g24_tmp_g.data(), F_exp, gt.sign_c_g[ml], false);
+                            cpu_fwht256_vec_pre(cpu_u.data() + (size_t)i * F_exp, cpu_g24_tmp_u.data(), F_exp, gt.sign_c_u[ml], false);
+                            if (cprod) {
+                                float* dst = cpu_a_f32.data() + (size_t)i * F_exp;
+                                for (int j = 0; j < F_exp; ++j) {
+                                    float g = cpu_g24_tmp_g[j], u = cpu_g24_tmp_u[j];
+                                    float a = (g / (1.0f + expf(-g))) * u;
+                                    if (clamp_exp > 0.0f) a = std::max(-clamp_exp, std::min(clamp_exp, a));
+                                    dst[j] = a;
+                                }
+                            } else {
+                                cpu_swiglu_clamp(cpu_g24_tmp_g.data(), cpu_g24_tmp_u.data(), cpu_a_f32.data() + (size_t)i * F_exp, F_exp, clamp_exp);
+                            }
+                            cpu_fwht256_vec_pre(cpu_a_f32.data() + (size_t)i * F_exp, cpu_fwht_tmp.data(), F_exp, gt.sign_r_dn[ml], true);
+                            cpu_g24_quant_x_i8(cpu_fwht_tmp.data(), F_exp, cpu_a8.data() + (size_t)i * DN_STRIDE, DN_STRIDE, cpu_a_sc[i], cpu_a_sum[i]);
+                        }
+                        constexpr int RCHUNK = 256;
+                        for (int i = 0; i < n_ram_cpu; ++i) {
+                            const uint8_t* bd = ram_slot_ptr[t3_ram_idx[i]] + G24SlotLayout::DOWN_OFF;
+                            for (int r0 = 0; r0 < D; r0 += RCHUNK) {
+                                int r1 = std::min(D, r0 + RCHUNK);
+                                ChunkJob jd{}; jd.kind = 4; jd.q_ptr = reinterpret_cast<const uint16_t*>(bd);
+                                jd.g24_hi = bd + G24SlotLayout::DN_HI_OFF; jd.s_ptr = reinterpret_cast<const uint16_t*>(bd + G24SlotLayout::DN_SC_OFF);
+                                jd.g24_x8 = cpu_a8.data() + (size_t)i * DN_STRIDE; jd.g24_xsum = cpu_a_sum[i];
+                                jd.y_ptr = cpu_d.data() + (size_t)i * D;
+                                jd.xsc = cpu_a_sc[i]; jd.r0 = r0; jd.r1 = r1; jd.g24_nq4 = G24SlotLayout::DN_NQ4;
+                                jobs.push_back(jd);
+                            }
+                        }
+                        auto t_mp2 = std::chrono::steady_clock::now();
+                        run_io_jobs();
+                        if (moe_prof) mp_cdn += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_mp2).count();
+                        memset(cpu_fwht_tmp.data(), 0, D * 4);
+                        for (int i = 0; i < n_ram_cpu; ++i) {
+                            float wi = t3_ram_w[i];
+                            const float* src = cpu_d.data() + (size_t)i * D;
+                            for (int j = 0; j < D; ++j) cpu_fwht_tmp[j] += wi * src[j];
+                        }
+                        cpu_fwht256_vec_pre(cpu_fwht_tmp.data(), h_y_cpu, D, gt.sign_c_dn[ml], false);
+                    } else {
+                        for (int i = 0; i < n_ram_cpu; ++i) {
+                            cpu_swiglu_clamp(cpu_g.data() + (size_t)i * F_exp, cpu_u.data() + (size_t)i * F_exp,
+                                             cpu_a_f32.data() + (size_t)i * F_exp, F_exp, clamp_exp);
+                            cpu_fwht_quant_i16(cpu_a_f32.data() + (size_t)i * F_exp, cpu_fwht_tmp.data(),
+                                               cpu_a16.data() + (size_t)i * F_exp, cpu_a_sc[i], F_exp);
+                        }
+                        constexpr int RCHUNK = 512;
+                        for (int i = 0; i < n_ram_cpu; ++i) {
+                            int ridx = t3_ram_idx[i];
+                            const uint8_t* bp = ram_slot_ptr[ridx];
+                            bool e12 = (ram_slot_e12[ridx] != 0);
+                            size_t q_d_o = e12 ? E12SlotLayout::Q_DOWN_OFF : Q_DOWN_OFF;
+                            size_t s_d_o = e12 ? E12SlotLayout::S_DOWN_OFF : S_DOWN_OFF;
+                            const uint16_t* qd = reinterpret_cast<const uint16_t*>(bp + q_d_o);
+                            const uint16_t* sd = reinterpret_cast<const uint16_t*>(bp + s_d_o);
+                            for (int r0 = 0; r0 < D; r0 += RCHUNK) {
+                                int r1 = std::min(D, r0 + RCHUNK);
+                                ChunkJob jd{}; jd.kind = 1; jd.is_e12 = e12; jd.q_ptr = qd; jd.s_ptr = sd;
+                                jd.x16_ptr = cpu_a16.data() + (size_t)i * F_exp;
+                                jd.y_ptr = cpu_d.data() + (size_t)i * D;
+                                jd.xsc = cpu_a_sc[i]; jd.K = F_exp; jd.r0 = r0; jd.r1 = r1;
+                                jobs.push_back(jd);
+                            }
+                        }
+                        auto t_mp2 = std::chrono::steady_clock::now();
+                        run_io_jobs();
+                        if (moe_prof) mp_cdn += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_mp2).count();
+                        memset(h_y_cpu, 0, D * 4);
+                        for (int i = 0; i < n_ram_cpu; ++i) {
+                            float wi = t3_ram_w[i];
+                            const float* src = cpu_d.data() + (size_t)i * D;
+                            for (int j = 0; j < D; ++j) h_y_cpu[j] += wi * src[j];
+                        }
                     }
                 }
 
                 // 5) Wait for DMA & run all Tier-2 + staged Tier-3 experts in 1 fused batched launch on dev_fast!
-                if (n_fast > 0) {
+                if ((n_fast + n_fast_12) > 0) {
                   if (!fast_launched_early) {
                     if ((!opt.cpu_ram && !t3_ram_idx.empty()) || !t3_nvme_idx.empty()) {
                         YOGO_CUDA_CHECK(cudaStreamWaitEvent(st_fast, ev_dma_done, 0));
                     }
-                    YOGO_CUDA_CHECK(cudaMemcpyAsync(d_fast_ptrs, hp_fast, n_fast * sizeof(uint8_t*), cudaMemcpyHostToDevice, st_fast));
-                    YOGO_CUDA_CHECK(cudaMemcpyAsync(d_fast_w, hw_fast, n_fast * 4, cudaMemcpyHostToDevice, st_fast));
-                    e8_fwht_quant_kernel<<<1, 256, (D + 8) * 4, st_fast>>>(d_norm, d_e8_xi8, d_e8_xsc, D);
+                    size_t csz = cold_slot_bytes();
+                    for (int i = 0; i < n_fast_12; ++i) {
+                        hp_fast[n_fast + i] = d_dyn_e12_pool + (size_t)m_t2_e12_slots[i] * csz;
+                        hw_fast[n_fast + i] = m_t2_e12_w[i];
+                    }
                     e_start();
-                    int smem_g = (D / 4) * 4 + 512 * 8;
-                    int smem_d = (F_exp / 4) * 4 + 512 * 8;
-                    glm5_e8_gemv_ptrs_kernel<<<dim3((F_exp + 15) / 16, n_fast), 128, smem_g, st_fast>>>(
-                        d_e8_xi8, d_e8_xsc, d_fast_ptrs, Q_GATE_OFF, S_GATE_OFF, d_e8_g, F_exp, D, 1);
-                    glm5_e8_gemv_ptrs_kernel<<<dim3((F_exp + 15) / 16, n_fast), 128, smem_g, st_fast>>>(
-                        d_e8_xi8, d_e8_xsc, d_fast_ptrs, Q_UP_OFF, S_UP_OFF, d_e8_u, F_exp, D, 1);
-                    glm5_swiglu_clamp_kernel<<<(n_fast * F_exp) / 256, 256, 0, st_fast>>>(d_e8_g, d_e8_u, d_e8_g, n_fast * F_exp, clamp_exp);
-                    e8_fwht_quant_kernel<<<n_fast, 256, (F_exp + 8) * 4, st_fast>>>(d_e8_g, d_e8_xi8, d_e8_xsc, F_exp);
-                    glm5_e8_gemv_ptrs_kernel<<<dim3((D + 15) / 16, n_fast), 128, smem_d, st_fast>>>(
-                        d_e8_xi8, d_e8_xsc, d_fast_ptrs, Q_DOWN_OFF, S_DOWN_OFF, d_e8_d, D, F_exp, n_fast);
-                    glm5_moe_weighted_add_kernel<<<D / 256, 256, 0, st_fast>>>(d_e8_d, d_fast_w, d_moe_out, n_fast, D, false);
+                    launch_fast_hybrid_moe(hp_fast, hw_fast, n_fast, n_fast_12, ml);
                     e_stop(emoe);
                   }
                     if (pstat && il == 3) {
@@ -2892,6 +3994,9 @@ struct Glm5NextEngine {
                 fflush(stdout);
             }
         }
+        if (opt.async_sieve_cap > 0 && !sieve_recording && !vram_only_draft) {
+            run_online_sieve_swaps(opt.async_sieve_cap);
+        }
         double tok_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_tok_start).count();
         stats.tokens++;
         stats.dense_ms += dense_acc;
@@ -2995,10 +4100,28 @@ struct Glm5NextEngine {
 
         int smem_g = (D / 4) * 4 + 512 * 8;
         int smem_d = (F_exp / 4) * 4 + 512 * 8;
+        const bool use_bgraph = (batch_graphs_ready && B >= 2 && B <= 5);
 
         for (int il = 0; il < L; ++il) {
             auto t_l0 = std::chrono::steady_clock::now();
             const auto& ly = layers[il];
+
+            if (use_bgraph && !ly.is_mla) {
+                YOGO_CUDA_CHECK(cudaGraphLaunch(kda_pre_b_graphs[B][il], st_fast));
+                if (ly.is_dense) {
+                    if (vprof) vp_dense += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_l0).count();
+                    continue;
+                }
+                YOGO_CUDA_CHECK(cudaEventRecord(ev_fast_done, st_fast));
+                while (cudaEventQuery(ev_fast_done) == cudaErrorNotReady) _mm_pause();
+                if (vprof) vp_dense += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_l0).count();
+                goto tsd_after_router_sync;
+            }
+
+            if (use_bgraph && ly.is_mla) {
+                YOGO_CUDA_CHECK(cudaGraphLaunch(mla_pre_b_graphs[B][il], st_fast));
+                goto tsd_mla_attn_loop;
+            }
 
             // --- Phase A: Batched M x B mHC attn pre + KDA/MLA + hc_attn_post + mHC ffn pre ---
             glm5_rms_norm_kernel<<<dim3(1, B), 256, 0, st_fast>>>(d_tsd_x_hc, nullptr, d_tsd_flat, hc_mult * D, rms_eps);
@@ -3037,18 +4160,12 @@ struct Glm5NextEngine {
                     glm5_kda_conv_silu_l2_kernel<<<H, D_kda, 0, st_fast>>>(vb, ly.d_conv_v, ly.d_ssm_v_conv, vb, false, 1e-6f);
                     glm5_kda_gate_kernel<<<H, D_kda, 0, st_fast>>>(g1b, ly.d_ssm_dt_b, ly.d_ssm_a, betab, g1b, betab, kda_gate_lb);
 
-                    // Save exact KDA step inputs + conv snapshot for rollback (skip b == B-1 since all-accept needs no rollback!)
+                    // Save exact KDA step inputs + conv snapshot for rollback (1 fused kernel instead of 8 WDDM memcpys!)
                     if (b + 1 < B) {
                         float* sp = d_tsd_qkv_gb + ((size_t)b * kda_cnt + ki) * step_f;
-                        cudaMemcpyAsync(sp + 0 * D_inner, qb,    D_inner * 4, cudaMemcpyDeviceToDevice, st_fast);
-                        cudaMemcpyAsync(sp + 1 * D_inner, kb,    D_inner * 4, cudaMemcpyDeviceToDevice, st_fast);
-                        cudaMemcpyAsync(sp + 2 * D_inner, vb,    D_inner * 4, cudaMemcpyDeviceToDevice, st_fast);
-                        cudaMemcpyAsync(sp + 3 * D_inner, g1b,   D_inner * 4, cudaMemcpyDeviceToDevice, st_fast);
-                        cudaMemcpyAsync(sp + 4 * D_inner, betab, H * 4,       cudaMemcpyDeviceToDevice, st_fast);
                         float* cp = d_tsd_conv + ((size_t)b * kda_cnt + ki) * (3 * conv_f);
-                        cudaMemcpyAsync(cp + 0 * conv_f, ly.d_conv_q, conv_f * 4, cudaMemcpyDeviceToDevice, st_fast);
-                        cudaMemcpyAsync(cp + 1 * conv_f, ly.d_conv_k, conv_f * 4, cudaMemcpyDeviceToDevice, st_fast);
-                        cudaMemcpyAsync(cp + 2 * conv_f, ly.d_conv_v, conv_f * 4, cudaMemcpyDeviceToDevice, st_fast);
+                        glm5_save_kda_step_kernel<<<((int)(conv_f) + 255) / 256, 256, 0, st_fast>>>(
+                            qb, kb, vb, g1b, betab, ly.d_conv_q, ly.d_conv_k, ly.d_conv_v, sp, cp, D_inner, H);
                     }
 
                     glm5_kda_step_kernel<<<kda_grid, kda_blk, 0, st_fast>>>(qb, kb, vb, g1b, betab, ly.d_kda_state, ob);
@@ -3073,6 +4190,7 @@ struct Glm5NextEngine {
                 gemm_batch(ly.wq_b, d_tsd_qr, d_tsd_q, B);
                 glm5_rms_norm_kernel<<<dim3(1, B), 256, 0, st_fast>>>(d_tsd_kv, ly.d_kv_a_norm, d_tsd_kv, kv_lora, rms_eps);
 
+            tsd_mla_attn_loop:
                 float kq_scale = 1.0f / sqrtf((float)d_k_mla);
                 for (int b = 0; b < B; ++b) {
                     int pos = pos_start + b;
@@ -3117,6 +4235,18 @@ struct Glm5NextEngine {
                 gemm_batch(ly.wo, d_tsd_o, d_tsd_proj, B);
             }
 
+            if (use_bgraph && ly.is_mla) {
+                YOGO_CUDA_CHECK(cudaGraphLaunch(mla_tail_b_graphs[B][il], st_fast));
+                if (ly.is_dense) {
+                    if (vprof) vp_dense += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_l0).count();
+                    continue;
+                }
+                YOGO_CUDA_CHECK(cudaEventRecord(ev_fast_done, st_fast));
+                while (cudaEventQuery(ev_fast_done) == cudaErrorNotReady) _mm_pause();
+                if (vprof) vp_dense += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_l0).count();
+                goto tsd_after_router_sync;
+            }
+
             // mHC attn post + mHC ffn pre (100% batched, ZERO x_hc D2D memcpys!)
             glm5_hc_post_kernel<<<dim3(D / 256, B), 256, 0, st_fast>>>(
                 d_tsd_proj, d_tsd_x_hc, d_tsd_post, d_tsd_comb, d_tsd_x_hc_out, D);
@@ -3146,7 +4276,7 @@ struct Glm5NextEngine {
             // Batched routers in 2 single launches + 1 SINGLE D2H sync per MoE layer!
             f32_gemm_batch(ly.d_router, d_tsd_norm, d_tsd_rlogits, E, D, B);
             glm5_router_topk8_sigmoid_kernel<<<dim3(1, B), 256, 0, st_fast>>>(
-                d_tsd_rlogits, ly.d_exp_probs_b, d_tsd_eids, d_tsd_ew, E, K_used, exp_w_scale, exp_w_norm);
+                d_tsd_rlogits, ly.d_exp_probs_b, ly.d_exp_grav_b, d_grav_prot, d_tsd_eids, d_tsd_ew, E, K_used, exp_w_scale, exp_w_norm);
             YOGO_CUDA_CHECK(cudaMemcpyAsync(h_tsd_eids, d_tsd_eids, (size_t)B * K_used * 4, cudaMemcpyDeviceToHost, st_fast));
             YOGO_CUDA_CHECK(cudaMemcpyAsync(h_tsd_ew,   d_tsd_ew,   (size_t)B * K_used * 4, cudaMemcpyDeviceToHost, st_fast));
             // Also copy d_tsd_norm[B, D] async to host BEFORE the router sync so h_xn_batch is ready with ZERO extra sync!
@@ -3154,9 +4284,47 @@ struct Glm5NextEngine {
             cudaStreamSynchronize(st_fast);
             if (vprof) vp_dense += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_l0).count();
 
+        tsd_after_router_sync:
             // --- Phase B: DEDUPLICATE & CLASSIFY ALL EXPERTS ACROSS b=0..B-1 ---
             auto t_b0 = std::chrono::steady_clock::now();
             int ml = il - (L - L_moe);
+            if (batch_gravity > 0.0f) {
+                float rl_b[8 * 288];
+                YOGO_CUDA_CHECK(cudaMemcpy(rl_b, d_tsd_rlogits, (size_t)B * E * 4, cudaMemcpyDeviceToHost));
+                uint8_t cold_seen[288] = {0};
+                const float* hb = h_exp_bias[ml].data();
+                for (int b = 0; b < B; ++b) {
+                    const float* rlb = rl_b + b * E;
+                    float pb[288], sb[288];
+                    for (int e = 0; e < E; ++e) {
+                        int idx = ml * E + e;
+                        bool in_vram = (cache.dyn_slot[idx] >= 0 || cache.vault_slot[idx] >= 0 ||
+                                        (dyn_e12_cap > 0 && dyn_e12_slot[idx] >= 0) ||
+                                        (vault_e12_cap > 0 && vault_e12_slot[idx] >= 0));
+                        float p = 1.0f / (1.0f + expf(-rlb[e]));
+                        pb[e] = p;
+                        sb[e] = p + hb[e] + (in_vram ? sieve_gravity : (cold_seen[e] ? batch_gravity : 0.0f));
+                    }
+                    int32_t* eids_b = h_tsd_eids + b * K_used;
+                    float*   ew_b   = h_tsd_ew   + b * K_used;
+                    float wsum = 0.0f;
+                    for (int k = 0; k < K_used; ++k) {
+                        int bi = 0; float bv = -1e30f;
+                        for (int e = 0; e < E; ++e) if (sb[e] > bv) { bv = sb[e]; bi = e; }
+                        eids_b[k] = bi;
+                        ew_b[k]   = pb[bi];
+                        wsum += pb[bi];
+                        sb[bi] = -1e30f;
+                        int idx = ml * E + bi;
+                        bool in_vram = (cache.dyn_slot[idx] >= 0 || cache.vault_slot[idx] >= 0 ||
+                                        (dyn_e12_cap > 0 && dyn_e12_slot[idx] >= 0) ||
+                                        (vault_e12_cap > 0 && vault_e12_slot[idx] >= 0));
+                        if (!in_vram) cold_seen[bi] = 1;
+                    }
+                    float mul = exp_w_norm ? (exp_w_scale / std::max(1e-12f, wsum)) : exp_w_scale;
+                    for (int k = 0; k < K_used; ++k) ew_b[k] *= mul;
+                }
+            }
             std::fill(seen.begin(), seen.end(), 0);
             std::fill(exp_fast_ptr.begin(), exp_fast_ptr.end(), nullptr);
             std::fill(ram_map.begin(), ram_map.end(), -1);
@@ -3164,16 +4332,25 @@ struct Glm5NextEngine {
 
             int stage_cur = 0, dropped_cold = 0;
             int n_uniq_ram_cpu = 0, n_ram_pairs = 0, total_vault_hits = 0;
-            int n1_12_b[8] = {0};
+            int n1_12_b[8] = {0}, nf_12_b[8] = {0};
             const uint8_t* v12_ptrs_b[8][8];
             float v12_w_b[8][8];
+            const uint8_t* f12_ptrs_b[8][8];
+            float f12_w_b[8][8];
+            float ram_exp_max_wf[64] = {0.0f};
+            float b_renorm_scale[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+            size_t csz_b = cold_slot_bytes();
             for (int b = 0; b < B; ++b) { n1_b[b] = 0; n_ram_b[b] = 0; }
 
             for (int b = 0; b < B; ++b) {
                 const int32_t* eids_b = h_tsd_eids + b * K_used;
                 const float*   ew_b   = h_tsd_ew   + b * K_used;
+                update_live_ema_layer(ml, eids_b, ew_b);
+                record_session_layer(ml, eids_b, ew_b);
                 float w_sum = 0.0f;
                 for (int k = 0; k < K_used; ++k) w_sum += ew_b[k];
+                int n1_start = n1_b[b], n1_12_start = n1_12_b[b], nf_12_start = nf_12_b[b];
+                float kept_sum_b = 0.0f;
                 for (int k = 0; k < K_used; ++k) {
                     skip_bk[b][k] = false;
                     int eid = eids_b[k];
@@ -3185,15 +4362,24 @@ struct Glm5NextEngine {
                         h_vault_w_batch[b * K_used + n1_b[b]]    = ew_b[k];
                         n1_b[b]++;
                         total_vault_hits++;
+                        kept_sum_b += ew_b[k];
                         if (!seen[eid]) { seen[eid] = 1; stats.hits_vault++; }
                     } else if (vault_e12_cap > 0 && vault_e12_slot[idx] >= 0 && dev_vault >= 0) {
-                        v12_ptrs_b[b][n1_12_b[b]] = d_vault_e12_pool + (size_t)vault_e12_slot[idx] * E12SlotLayout::SLOT_BYTES;
+                        v12_ptrs_b[b][n1_12_b[b]] = d_vault_e12_pool + (size_t)vault_e12_slot[idx] * csz_b;
                         v12_w_b[b][n1_12_b[b]]    = ew_b[k];
                         n1_12_b[b]++;
                         total_vault_hits++;
+                        kept_sum_b += ew_b[k];
                         if (!seen[eid]) { seen[eid] = 1; stats.hits_vault++; }
                     } else if (cache.dyn_slot[idx] >= 0) {
                         exp_fast_ptr[eid] = d_dyn_pool + (size_t)cache.dyn_slot[idx] * SLOT_BYTES;
+                        kept_sum_b += ew_b[k];
+                        if (!seen[eid]) { seen[eid] = 1; stats.hits_dyn++; }
+                    } else if (dyn_e12_cap > 0 && dyn_e12_slot[idx] >= 0) {
+                        f12_ptrs_b[b][nf_12_b[b]] = d_dyn_e12_pool + (size_t)dyn_e12_slot[idx] * csz_b;
+                        f12_w_b[b][nf_12_b[b]]    = ew_b[k];
+                        nf_12_b[b]++;
+                        kept_sum_b += ew_b[k];
                         if (!seen[eid]) { seen[eid] = 1; stats.hits_dyn++; }
                     } else if (ram_slot_ptr[idx] != nullptr) {
                         if (rdte_ram_tau > 0.0f && w_frac < rdte_ram_tau) {
@@ -3206,14 +4392,17 @@ struct Glm5NextEngine {
                                 ram_map[eid] = u;
                                 ram_exp_idx[u] = idx;
                                 ram_exp_nt[u] = 0;
+                                ram_exp_max_wf[u] = 0.0f;
                                 stats.misses_ram++;
                             }
+                            if (w_frac > ram_exp_max_wf[u]) ram_exp_max_wf[u] = w_frac;
                             int pu = ram_exp_nt[u]++;
                             int p = n_ram_pairs++;
                             ram_exp_tok[u][pu] = b;
                             ram_exp_w[u][pu] = ew_b[k];
                             ram_exp_pair[u][pu] = p;
                             n_ram_b[b]++;
+                            kept_sum_b += ew_b[k];
                         } else if (!seen[eid]) {
                             seen[eid] = 1;
                             if (stage_cur < stage_cap) {
@@ -3222,9 +4411,12 @@ struct Glm5NextEngine {
                                 exp_fast_ptr[eid] = d_stage_pool + (size_t)stage_cur * SLOT_BYTES;
                                 stage_cur++;
                                 stats.misses_ram++;
+                                kept_sum_b += ew_b[k];
                             } else {
                                 dropped_cold++;
                             }
+                        } else {
+                            kept_sum_b += ew_b[k];
                         }
                     } else {
                         if (rdte_nvme_tau > 0.0f && w_frac < rdte_nvme_tau) {
@@ -3238,10 +4430,27 @@ struct Glm5NextEngine {
                                 exp_fast_ptr[eid] = d_stage_pool + (size_t)stage_cur * SLOT_BYTES;
                                 stage_cur++;
                                 stats.misses_nvme++;
+                                kept_sum_b += ew_b[k];
                             } else {
                                 dropped_cold++;
                             }
+                        } else {
+                            kept_sum_b += ew_b[k];
                         }
+                    }
+                }
+                if (rdte_renorm && (rdte_ram_tau > 0.0f || rdte_nvme_tau > 0.0f) && kept_sum_b > 1e-4f && kept_sum_b < w_sum) {
+                    float sc = std::min(2.5f, w_sum / kept_sum_b);
+                    b_renorm_scale[b] = sc;
+                    for (int j = n1_start; j < n1_b[b]; ++j) h_vault_w_batch[b * K_used + j] *= sc;
+                    for (int j = n1_12_start; j < n1_12_b[b]; ++j) v12_w_b[b][j] *= sc;
+                    for (int j = nf_12_start; j < nf_12_b[b]; ++j) f12_w_b[b][j] *= sc;
+                }
+            }
+            if (rdte_renorm && (rdte_ram_tau > 0.0f || rdte_nvme_tau > 0.0f)) {
+                for (int u = 0; u < n_uniq_ram_cpu; ++u) {
+                    for (int pu = 0; pu < ram_exp_nt[u]; ++pu) {
+                        ram_exp_w[u][pu] *= b_renorm_scale[ram_exp_tok[u][pu]];
                     }
                 }
             }
@@ -3250,10 +4459,65 @@ struct Glm5NextEngine {
                 if (warn_cnt++ < 10) fprintf(stderr, "\n[TSD WARN] L%d dropped %d cold experts (stage_cur=%d >= stage_cap=%d)!\n", il, dropped_cold, stage_cur, stage_cap);
             }
 
-            // 1) Launch ALL B tokens' Tier-1 Vault work (hybrid E8-16b + E8-12b) on GPU 1 in ONE single stream burst!
+            // 1) Launch ALL B tokens' Tier-1 Vault work on GPU 1 in ONE single deduplicated burst!
             if (total_vault_hits > 0 && dev_vault >= 0) {
                 cudaSetDevice(dev_vault);
                 YOGO_CUDA_CHECK(cudaMemcpyAsync(dv_xn_batch, h_xn_batch, (size_t)B * D * 4, cudaMemcpyHostToDevice, st_vault));
+                if (opt.use_pg24 && pg24_vault_b.h_meta) {
+                    auto* hm = pg24_vault_b.h_meta;
+                    int v_map[64];
+                    const uint8_t* v_ptr_list[64];
+                    int v_u = 0, v_p = 0, v_max_nt = 1;
+                    for (int b = 0; b < B; ++b) {
+                        hm->b_cnt[b] = 0;
+                        int n1_12 = n1_12_b[b];
+                        for (int j = 0; j < n1_12; ++j) {
+                            const uint8_t* ptr = v12_ptrs_b[b][j];
+                            int u = -1;
+                            for (int q = 0; q < v_u; ++q) { if (v_ptr_list[q] == ptr) { u = q; break; } }
+                            if (u < 0) {
+                                u = v_u++;
+                                v_ptr_list[u] = ptr;
+                                hm->exp_ptrs[u] = ptr;
+                                hm->u_nt[u] = 0;
+                            }
+                            int t = hm->u_nt[u]++;
+                            if (t + 1 > v_max_nt) v_max_nt = t + 1;
+                            int p = v_p++;
+                            hm->u_tok[u][t]  = (uint8_t)b;
+                            hm->u_pair[u][t] = (uint8_t)p;
+                            int bc = hm->b_cnt[b]++;
+                            hm->b_pair[b][bc] = (uint8_t)p;
+                            hm->b_w[b][bc]    = v12_w_b[b][j];
+                        }
+                    }
+                    (void)v_map;
+                    YOGO_CUDA_CHECK(cudaMemcpyAsync(pg24_vault_b.d_meta, hm, sizeof(PG24BatchMeta), cudaMemcpyHostToDevice, st_vault));
+                    constexpr int GU_KPAD = PG24SlotLayout::GU_KPAD;
+                    constexpr int DN_KPAD = PG24SlotLayout::DN_KPAD;
+                    int smem_nt = std::min(4, v_max_nt);
+                    float gmul = g24_cpu().g24_scale_mul;
+                    g24_fwht256_quant_i8_batch_kernel<<<B, 256, (D + 16) * 4, st_vault>>>(
+                        dv_xn_batch, pg24_vault_b.d_xi8, pg24_vault_b.d_xsc, pg24_vault_b.d_xsum, D, GU_KPAD, g24_seed_r(ml, 0));
+                    pg24_gemm_bm_ptrs_kernel<8, 3, false><<<dim3((F_exp + 31) / 32, v_u), 256, (size_t)smem_nt * GU_KPAD, st_vault>>>(
+                        pg24_vault_b.d_xi8, pg24_vault_b.d_xsc, pg24_vault_b.d_xsum, g24_vault.d_p4, pg24_vault_b.d_meta,
+                        PG24SlotLayout::GATE_OFF, PG24SlotLayout::GU_PLANE_SZ, PG24SlotLayout::GU_SC_OFF,
+                        pg24_vault_b.d_g, F_exp, PG24SlotLayout::GU_NOCT, gmul);
+                    pg24_gemm_bm_ptrs_kernel<8, 3, false><<<dim3((F_exp + 31) / 32, v_u), 256, (size_t)smem_nt * GU_KPAD, st_vault>>>(
+                        pg24_vault_b.d_xi8, pg24_vault_b.d_xsc, pg24_vault_b.d_xsum, g24_vault.d_p4, pg24_vault_b.d_meta,
+                        PG24SlotLayout::UP_OFF, PG24SlotLayout::GU_PLANE_SZ, PG24SlotLayout::GU_SC_OFF,
+                        pg24_vault_b.d_u, F_exp, PG24SlotLayout::GU_NOCT, gmul);
+                    g24_mid_inv_swiglu_fwd_quant_kernel<<<v_p, 256, (2 * F_exp + 16) * 4, st_vault>>>(
+                        pg24_vault_b.d_g, pg24_vault_b.d_u, pg24_vault_b.d_ai8, pg24_vault_b.d_asc, pg24_vault_b.d_asum,
+                        F_exp, DN_KPAD, clamp_exp, g24_clip_prod(),
+                        g24_seed_c(ml, 0), g24_seed_c(ml, 1), g24_seed_r(ml, 2));
+                    pg24_gemm_bm_ptrs_kernel<4, 3, true><<<dim3((D + 63) / 64, v_u), 256, (size_t)smem_nt * DN_KPAD, st_vault>>>(
+                        pg24_vault_b.d_ai8, pg24_vault_b.d_asc, pg24_vault_b.d_asum, g24_vault.d_p4, pg24_vault_b.d_meta,
+                        PG24SlotLayout::DOWN_OFF, PG24SlotLayout::DN_PLANE_SZ, PG24SlotLayout::DN_SC_OFF,
+                        pg24_vault_b.d_d, D, PG24SlotLayout::DN_NOCT, gmul);
+                    g24_weighted_inv_fwht256_batch_kernel<<<B, 256, D * 4, st_vault>>>(
+                        pg24_vault_b.d_d, pg24_vault_b.d_meta, dv_y_batch, D, g24_seed_c(ml, 2));
+                } else {
                 YOGO_CUDA_CHECK(cudaMemsetAsync(dv_y_batch, 0, (size_t)B * D * 4, st_vault));
                 int smem_g12 = (D / 4) * 4 + 384;
                 int smem_d12 = (F_exp / 4) * 4 + 384;
@@ -3294,6 +4558,7 @@ struct Glm5NextEngine {
                     }
                     glm5_moe_weighted_add_kernel<<<D / 256, 256, 0, st_vault>>>(dv_d, dw, dv_y_batch + (size_t)b * D, ntot, D, false);
                 }
+                }
                 YOGO_CUDA_CHECK(cudaMemcpyAsync(h_y_vault_batch, dv_y_batch, (size_t)B * D * 4, cudaMemcpyDeviceToHost, st_vault));
                 YOGO_CUDA_CHECK(cudaEventRecord(ev_vault_done, st_vault));
                 cudaStreamQuery(st_vault); // Immediate WDDM flush to RTX 3060!
@@ -3301,12 +4566,79 @@ struct Glm5NextEngine {
             }
 
             // 2) Launch Batched M x B Shared Expert on GPU 0 (reads sh_gate/up/down ONCE for all B tokens!)
-            last_qxb_ptr = nullptr;
-            gemm_batch(ly.sh_gate, d_tsd_norm, d_tsd_ff_g, B);
-            gemm_batch(ly.sh_up,   d_tsd_norm, d_tsd_ff_u, B);
-            glm5_swiglu_clamp_kernel<<<(B * F_exp) / 256, 256, 0, st_fast>>>(d_tsd_ff_g, d_tsd_ff_u, d_tsd_ff_a, B * F_exp, clamp_shexp);
-            last_qxb_ptr = nullptr;
-            gemm_batch(ly.sh_down, d_tsd_ff_a, d_tsd_proj, B);
+            if (use_bgraph) {
+                YOGO_CUDA_CHECK(cudaGraphLaunch(shexp_b_graphs[B][il], st_fast));
+            } else {
+                last_qxb_ptr = nullptr;
+                gemm_batch(ly.sh_gate, d_tsd_norm, d_tsd_ff_g, B);
+                gemm_batch(ly.sh_up,   d_tsd_norm, d_tsd_ff_u, B);
+                glm5_swiglu_clamp_kernel<<<(B * F_exp) / 256, 256, 0, st_fast>>>(d_tsd_ff_g, d_tsd_ff_u, d_tsd_ff_a, B * F_exp, clamp_shexp);
+                last_qxb_ptr = nullptr;
+                gemm_batch(ly.sh_down, d_tsd_ff_a, d_tsd_proj, B);
+            }
+
+            // 2b) 3-Processor Simultaneous Overlap: when Zero-NVMe P-G24, launch deduplicated GPU 0 Tier-2 Dyn
+            // RIGHT NOW so RTX 3080 Ti + RTX 3060 Vault + Ryzen 5800X CPU RAM all execute concurrently!
+            bool pg24_fast_launched = false;
+            if (opt.use_pg24 && pg24_fast_b.h_meta && uniq_nvme.empty() && uniq_ram.empty()) {
+                auto* hm = pg24_fast_b.h_meta;
+                const uint8_t* f_ptr_list[64];
+                int f_u = 0, f_p = 0, f_max_nt = 1;
+                for (int b = 0; b < B; ++b) {
+                    hm->b_cnt[b] = 0;
+                    int nf12 = nf_12_b[b];
+                    for (int j = 0; j < nf12; ++j) {
+                        const uint8_t* ptr = f12_ptrs_b[b][j];
+                        int u = -1;
+                        for (int q = 0; q < f_u; ++q) { if (f_ptr_list[q] == ptr) { u = q; break; } }
+                        if (u < 0) {
+                            u = f_u++;
+                            f_ptr_list[u] = ptr;
+                            hm->exp_ptrs[u] = ptr;
+                            hm->u_nt[u] = 0;
+                        }
+                        int t = hm->u_nt[u]++;
+                        if (t + 1 > f_max_nt) f_max_nt = t + 1;
+                        int p = f_p++;
+                        hm->u_tok[u][t]  = (uint8_t)b;
+                        hm->u_pair[u][t] = (uint8_t)p;
+                        int bc = hm->b_cnt[b]++;
+                        hm->b_pair[b][bc] = (uint8_t)p;
+                        hm->b_w[b][bc]    = f12_w_b[b][j];
+                    }
+                }
+                if (f_u > 0) {
+                    YOGO_CUDA_CHECK(cudaMemcpyAsync(pg24_fast_b.d_meta, hm, sizeof(PG24BatchMeta), cudaMemcpyHostToDevice, st_fast));
+                    constexpr int GU_KPAD = PG24SlotLayout::GU_KPAD;
+                    constexpr int DN_KPAD = PG24SlotLayout::DN_KPAD;
+                    int smem_nt = std::min(4, f_max_nt);
+                    float gmul = g24_cpu().g24_scale_mul;
+                    g24_fwht256_quant_i8_batch_kernel<<<B, 256, (D + 16) * 4, st_fast>>>(
+                        d_tsd_norm, pg24_fast_b.d_xi8, pg24_fast_b.d_xsc, pg24_fast_b.d_xsum, D, GU_KPAD, g24_seed_r(ml, 0));
+                    pg24_gemm_bm_ptrs_kernel<8, 3, false><<<dim3((F_exp + 31) / 32, f_u), 256, (size_t)smem_nt * GU_KPAD, st_fast>>>(
+                        pg24_fast_b.d_xi8, pg24_fast_b.d_xsc, pg24_fast_b.d_xsum, g24_fast.d_p4, pg24_fast_b.d_meta,
+                        PG24SlotLayout::GATE_OFF, PG24SlotLayout::GU_PLANE_SZ, PG24SlotLayout::GU_SC_OFF,
+                        pg24_fast_b.d_g, F_exp, PG24SlotLayout::GU_NOCT, gmul);
+                    pg24_gemm_bm_ptrs_kernel<8, 3, false><<<dim3((F_exp + 31) / 32, f_u), 256, (size_t)smem_nt * GU_KPAD, st_fast>>>(
+                        pg24_fast_b.d_xi8, pg24_fast_b.d_xsc, pg24_fast_b.d_xsum, g24_fast.d_p4, pg24_fast_b.d_meta,
+                        PG24SlotLayout::UP_OFF, PG24SlotLayout::GU_PLANE_SZ, PG24SlotLayout::GU_SC_OFF,
+                        pg24_fast_b.d_u, F_exp, PG24SlotLayout::GU_NOCT, gmul);
+                    g24_mid_inv_swiglu_fwd_quant_kernel<<<f_p, 256, (2 * F_exp + 16) * 4, st_fast>>>(
+                        pg24_fast_b.d_g, pg24_fast_b.d_u, pg24_fast_b.d_ai8, pg24_fast_b.d_asc, pg24_fast_b.d_asum,
+                        F_exp, DN_KPAD, clamp_exp, g24_clip_prod(),
+                        g24_seed_c(ml, 0), g24_seed_c(ml, 1), g24_seed_r(ml, 2));
+                    pg24_gemm_bm_ptrs_kernel<4, 3, true><<<dim3((D + 63) / 64, f_u), 256, (size_t)smem_nt * DN_KPAD, st_fast>>>(
+                        pg24_fast_b.d_ai8, pg24_fast_b.d_asc, pg24_fast_b.d_asum, g24_fast.d_p4, pg24_fast_b.d_meta,
+                        PG24SlotLayout::DOWN_OFF, PG24SlotLayout::DN_PLANE_SZ, PG24SlotLayout::DN_SC_OFF,
+                        pg24_fast_b.d_d, D, PG24SlotLayout::DN_NOCT, gmul);
+                    g24_weighted_inv_fwht256_batch_kernel<<<B, 256, D * 4, st_fast>>>(
+                        pg24_fast_b.d_d, pg24_fast_b.d_meta, d_tsd_moe_out, D, g24_seed_c(ml, 2));
+                } else {
+                    cudaMemsetAsync(d_tsd_moe_out, 0, (size_t)B * D * 4, st_fast);
+                }
+                cudaStreamQuery(st_fast); // Immediate WDDM flush to RTX 3080 Ti!
+                pg24_fast_launched = true;
+            }
 
             // 3) ONE SINGLE concurrent CPU worker batch: FUSED 1-Expert AVX2 (gate+up+swiglu+fwht+down in private L1D/L2!) + NVMe!
             jobs.clear();
@@ -3314,28 +4646,142 @@ struct Glm5NextEngine {
             if (need_dma) YOGO_CUDA_CHECK(cudaStreamWaitEvent(st_dma, ev_fast_done, 0));
 
             if (n_uniq_ram_cpu > 0) {
-                for (int b = 0; b < B; ++b) {
-                    if (n_ram_b[b] > 0) {
-                        cpu_fwht_quant_i16(h_xn_batch + (size_t)b * D, cpu_fwht_tmp.data(),
-                                           cpu_x16_b.data() + (size_t)b * D, cpu_xsc_b[b], D);
+                if (opt.use_pg24) {
+                    constexpr int GU_STRIDE = PG24SlotLayout::GU_KPAD + 16;
+                    constexpr int DN_STRIDE = PG24SlotLayout::DN_KPAD + 16;
+                    const auto& gt = g24_cpu();
+                    for (int b = 0; b < B; ++b) {
+                        if (n_ram_b[b] > 0) {
+                            cpu_fwht256_vec_pre(h_xn_batch + (size_t)b * D, cpu_fwht_tmp.data(), D, gt.sign_r_gu[ml], true);
+                            cpu_g24_quant_x_i8(cpu_fwht_tmp.data(), D, cpu_x8_b.data() + (size_t)b * GU_STRIDE, GU_STRIDE, cpu_xsc_b[b], cpu_xsum_b[b]);
+                        }
                     }
-                }
-                for (int u = 0; u < n_uniq_ram_cpu; ++u) {
-                    int ridx = ram_exp_idx[u];
-                    int nt = ram_exp_nt[u];
-                    ChunkJob jf{};
-                    jf.kind = 3;
-                    jf.is_e12 = (ram_slot_e12[ridx] != 0);
-                    jf.src_mem = ram_slot_ptr[ridx];
-                    jf.n_tok = nt;
-                    for (int t = 0; t < nt; ++t) {
-                        int tb = ram_exp_tok[u][t];
-                        int p  = ram_exp_pair[u][t];
-                        jf.x16_ptrs[t] = cpu_x16_b.data() + (size_t)tb * D;
-                        jf.xscs[t]     = cpu_xsc_b[tb];
-                        jf.y_ptrs[t]   = cpu_d_b.data() + (size_t)p * D;
+                    // Universal Row-Parallel L2-Tiled Multi-Token P-G24 Path:
+                    // Reads each unique RAM expert ONCE from DDR4 for all nt tokens sharing it,
+                    // AND splits rows across ALL worker threads regardless of n_uniq_ram_cpu (1..32)!
+                    if (uniq_nvme.empty() && uniq_ram.empty()) {
+                        int RCHUNK_GU = (n_uniq_ram_cpu <= 2) ? 128 : ((n_uniq_ram_cpu <= 6) ? 256 : 512);
+                        for (int u = 0; u < n_uniq_ram_cpu; ++u) {
+                            const uint8_t* bp = ram_slot_ptr[ram_exp_idx[u]];
+                            const uint8_t* bg = bp + PG24SlotLayout::GATE_OFF;
+                            const uint8_t* bu = bp + PG24SlotLayout::UP_OFF;
+                            int nt = ram_exp_nt[u];
+                            float wf = ram_exp_max_wf[u];
+                            int np = (pg24_tau1 > 0.0f && wf < pg24_tau1) ? 1
+                                   : ((pg24_tau2 > 0.0f && wf < pg24_tau2) ? 2 : 3);
+                            ChunkJob jg{}, ju{};
+                            jg.kind = 8; jg.src_mem = bg; jg.n_tok = nt;
+                            jg.pg24_psz = PG24SlotLayout::GU_PLANE_SZ; jg.pg24_sc_off = PG24SlotLayout::GU_SC_OFF; jg.pg24_np = np; jg.g24_nq4 = PG24SlotLayout::GU_NOCT;
+                            ju.kind = 8; ju.src_mem = bu; ju.n_tok = nt;
+                            ju.pg24_psz = PG24SlotLayout::GU_PLANE_SZ; ju.pg24_sc_off = PG24SlotLayout::GU_SC_OFF; ju.pg24_np = np; ju.g24_nq4 = PG24SlotLayout::GU_NOCT;
+                            for (int t = 0; t < nt; ++t) {
+                                int tb = ram_exp_tok[u][t];
+                                int p  = ram_exp_pair[u][t];
+                                jg.g24_x8_ptrs[t] = cpu_x8_b.data() + (size_t)tb * GU_STRIDE; jg.xscs[t] = cpu_xsc_b[tb]; jg.g24_xsums[t] = cpu_xsum_b[tb]; jg.y_ptrs[t] = cpu_g.data() + (size_t)p * F_exp;
+                                ju.g24_x8_ptrs[t] = cpu_x8_b.data() + (size_t)tb * GU_STRIDE; ju.xscs[t] = cpu_xsc_b[tb]; ju.g24_xsums[t] = cpu_xsum_b[tb]; ju.y_ptrs[t] = cpu_u.data() + (size_t)p * F_exp;
+                            }
+                            for (int r0 = 0; r0 < F_exp; r0 += RCHUNK_GU) {
+                                int r1 = std::min(F_exp, r0 + RCHUNK_GU);
+                                jg.r0 = r0; jg.r1 = r1; ju.r0 = r0; ju.r1 = r1;
+                                jobs.push_back(jg); jobs.push_back(ju);
+                            }
+                        }
+                        run_io_jobs();
+                        if (n_ram_pairs > 1 && !g24_clip_prod()) {
+                            for (int p = 0; p < n_ram_pairs; ++p) {
+                                ChunkJob jm{}; jm.kind = 6; jm.mid_ml = ml; jm.mid_slot = p;
+                                jobs.push_back(jm);
+                            }
+                            run_io_jobs();
+                        } else {
+                            bool cprod = g24_clip_prod();
+                            for (int p = 0; p < n_ram_pairs; ++p) {
+                                cpu_fwht256_vec_pre(cpu_g.data() + (size_t)p * F_exp, cpu_g24_tmp_g.data(), F_exp, gt.sign_c_g[ml], false);
+                                cpu_fwht256_vec_pre(cpu_u.data() + (size_t)p * F_exp, cpu_g24_tmp_u.data(), F_exp, gt.sign_c_u[ml], false);
+                                if (cprod) {
+                                    float* dst = cpu_a_f32.data() + (size_t)p * F_exp;
+                                    for (int j = 0; j < F_exp; ++j) {
+                                        float g = cpu_g24_tmp_g[j], u = cpu_g24_tmp_u[j];
+                                        float a = (g / (1.0f + expf(-g))) * u;
+                                        if (clamp_exp > 0.0f) a = std::max(-clamp_exp, std::min(clamp_exp, a));
+                                        dst[j] = a;
+                                    }
+                                } else {
+                                    cpu_swiglu_clamp(cpu_g24_tmp_g.data(), cpu_g24_tmp_u.data(), cpu_a_f32.data() + (size_t)p * F_exp, F_exp, clamp_exp);
+                                }
+                                cpu_fwht256_vec_pre(cpu_a_f32.data() + (size_t)p * F_exp, cpu_fwht_tmp.data(), F_exp, gt.sign_r_dn[ml], true);
+                                cpu_g24_quant_x_i8(cpu_fwht_tmp.data(), F_exp, cpu_a8.data() + (size_t)p * DN_STRIDE, DN_STRIDE, cpu_a_sc[p], cpu_a_sum[p]);
+                            }
+                        }
+                        int RCHUNK_DN = (n_uniq_ram_cpu <= 2) ? 256 : ((n_uniq_ram_cpu <= 6) ? 512 : 1024);
+                        for (int u = 0; u < n_uniq_ram_cpu; ++u) {
+                            const uint8_t* bd = ram_slot_ptr[ram_exp_idx[u]] + PG24SlotLayout::DOWN_OFF;
+                            int nt = ram_exp_nt[u];
+                            float wf = ram_exp_max_wf[u];
+                            int np = (pg24_tau1 > 0.0f && wf < pg24_tau1) ? 1
+                                   : ((pg24_tau2 > 0.0f && wf < pg24_tau2) ? 2 : 3);
+                            ChunkJob jd{};
+                            jd.kind = 8; jd.src_mem = bd; jd.n_tok = nt;
+                            jd.pg24_psz = PG24SlotLayout::DN_PLANE_SZ; jd.pg24_sc_off = PG24SlotLayout::DN_SC_OFF; jd.pg24_np = np; jd.g24_nq4 = PG24SlotLayout::DN_NOCT;
+                            for (int t = 0; t < nt; ++t) {
+                                int p = ram_exp_pair[u][t];
+                                jd.g24_x8_ptrs[t] = cpu_a8.data() + (size_t)p * DN_STRIDE; jd.xscs[t] = cpu_a_sc[p]; jd.g24_xsums[t] = cpu_a_sum[p]; jd.y_ptrs[t] = cpu_d_b.data() + (size_t)p * D;
+                            }
+                            for (int r0 = 0; r0 < D; r0 += RCHUNK_DN) {
+                                int r1 = std::min(D, r0 + RCHUNK_DN);
+                                jd.r0 = r0; jd.r1 = r1;
+                                jobs.push_back(jd);
+                            }
+                        }
+                        run_io_jobs();
+                    } else {
+                        for (int u = 0; u < n_uniq_ram_cpu; ++u) {
+                            int ridx = ram_exp_idx[u];
+                            int nt = ram_exp_nt[u];
+                            float wf = ram_exp_max_wf[u];
+                            int np = (pg24_tau1 > 0.0f && wf < pg24_tau1) ? 1
+                                   : ((pg24_tau2 > 0.0f && wf < pg24_tau2) ? 2 : 3);
+                            ChunkJob jf{};
+                            jf.kind = 7;
+                            jf.src_mem = ram_slot_ptr[ridx];
+                            jf.mid_ml = ml;
+                            jf.pg24_np = np;
+                            jf.n_tok = nt;
+                            for (int t = 0; t < nt; ++t) {
+                                int tb = ram_exp_tok[u][t];
+                                int p  = ram_exp_pair[u][t];
+                                jf.g24_x8_ptrs[t] = cpu_x8_b.data() + (size_t)tb * GU_STRIDE;
+                                jf.xscs[t]        = cpu_xsc_b[tb];
+                                jf.g24_xsums[t]   = cpu_xsum_b[tb];
+                                jf.y_ptrs[t]      = cpu_d_b.data() + (size_t)p * D;
+                            }
+                            jobs.push_back(jf);
+                        }
                     }
-                    jobs.push_back(jf);
+                } else {
+                    for (int b = 0; b < B; ++b) {
+                        if (n_ram_b[b] > 0) {
+                            cpu_fwht_quant_i16(h_xn_batch + (size_t)b * D, cpu_fwht_tmp.data(),
+                                               cpu_x16_b.data() + (size_t)b * D, cpu_xsc_b[b], D);
+                        }
+                    }
+                    for (int u = 0; u < n_uniq_ram_cpu; ++u) {
+                        int ridx = ram_exp_idx[u];
+                        int nt = ram_exp_nt[u];
+                        ChunkJob jf{};
+                        jf.kind = 3;
+                        jf.is_e12 = (ram_slot_e12[ridx] != 0);
+                        jf.src_mem = ram_slot_ptr[ridx];
+                        jf.n_tok = nt;
+                        for (int t = 0; t < nt; ++t) {
+                            int tb = ram_exp_tok[u][t];
+                            int p  = ram_exp_pair[u][t];
+                            jf.x16_ptrs[t] = cpu_x16_b.data() + (size_t)tb * D;
+                            jf.xscs[t]     = cpu_xsc_b[tb];
+                            jf.y_ptrs[t]   = cpu_d_b.data() + (size_t)p * D;
+                        }
+                        jobs.push_back(jf);
+                    }
                 }
             }
             for (size_t i = 0; i < uniq_ram.size(); ++i) {
@@ -3404,6 +4850,15 @@ struct Glm5NextEngine {
                         for (int j = 0; j < D; ++j) dst[j] += wi * src[j];
                     }
                 }
+                if (opt.use_pg24) {
+                    const auto& gt = g24_cpu();
+                    for (int b = 0; b < B; ++b) {
+                        if (n_ram_b[b] > 0) {
+                            memcpy(cpu_fwht_tmp.data(), h_y_cpu_batch + (size_t)b * D, (size_t)D * 4);
+                            cpu_fwht256_vec_pre(cpu_fwht_tmp.data(), h_y_cpu_batch + (size_t)b * D, D, gt.sign_c_dn[ml], false);
+                        }
+                    }
+                }
                 YOGO_CUDA_CHECK(cudaMemcpyAsync(d_y_cpu_batch, h_y_cpu_batch, (size_t)B * D * 4, cudaMemcpyHostToDevice, st_fast));
             }
             if (vprof) vp_cpu_nv += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_b0).count();
@@ -3418,6 +4873,7 @@ struct Glm5NextEngine {
 
             // --- Phase C: Execute GPU 0 Tier-2 + staged NVMe experts, merge Vault + CPU RAM + Shared, hc_ffn_post ---
             auto t_c0 = std::chrono::steady_clock::now();
+            if (!pg24_fast_launched)
             for (int b = 0; b < B; ++b) {
                 int pr_slot = (ptr_ring_idx++) & (PTR_RING - 1);
                 const uint8_t** hp_fast = h_fast_ptrs + pr_slot * K_used;
@@ -3431,20 +4887,60 @@ struct Glm5NextEngine {
                     int eid = eids_b[k];
                     if (exp_fast_ptr[eid] != nullptr) {
                         hp_fast[n_fast] = exp_fast_ptr[eid];
-                        hw_fast[n_fast] = ew_b[k];
+                        hw_fast[n_fast] = ew_b[k] * b_renorm_scale[b];
                         n_fast++;
                     }
                 }
-                if (n_fast > 0) {
-                    YOGO_CUDA_CHECK(cudaMemcpyAsync(d_fast_ptrs, hp_fast, n_fast * sizeof(uint8_t*), cudaMemcpyHostToDevice, st_fast));
-                    YOGO_CUDA_CHECK(cudaMemcpyAsync(d_fast_w, hw_fast, n_fast * 4, cudaMemcpyHostToDevice, st_fast));
+                int nf12 = nf_12_b[b];
+                if (opt.use_pg24 && nf12 > 0) {
+                    for (int j = 0; j < nf12; ++j) { hp_fast[j] = f12_ptrs_b[b][j]; hw_fast[j] = f12_w_b[b][j]; }
+                    YOGO_CUDA_CHECK(cudaMemcpyAsync(d_fast_ptrs, hp_fast, nf12 * sizeof(uint8_t*), cudaMemcpyHostToDevice, st_fast));
+                    YOGO_CUDA_CHECK(cudaMemcpyAsync(d_fast_w, hw_fast, nf12 * 4, cudaMemcpyHostToDevice, st_fast));
+                    constexpr int GU_KPAD = PG24SlotLayout::GU_KPAD;
+                    constexpr int DN_KPAD = PG24SlotLayout::DN_KPAD;
+                    float gmul = g24_cpu().g24_scale_mul;
+                    g24_fwht256_quant_i8_kernel<<<1, 256, (D + 16) * 4, st_fast>>>(nb, d_e8_xi8, d_e8_xsc, g24_fast.d_xsum, D, GU_KPAD, g24_seed_r(ml, 0));
+                    pg24_gemv_b1_ptrs_kernel<8, 3><<<dim3((F_exp + 31) / 32, nf12), 256, GU_KPAD, st_fast>>>(
+                        d_e8_xi8, d_e8_xsc, g24_fast.d_xsum, g24_fast.d_p4, d_fast_ptrs,
+                        PG24SlotLayout::GATE_OFF, PG24SlotLayout::GU_PLANE_SZ, PG24SlotLayout::GU_SC_OFF,
+                        d_e8_g, F_exp, PG24SlotLayout::GU_NOCT, 1, gmul);
+                    pg24_gemv_b1_ptrs_kernel<8, 3><<<dim3((F_exp + 31) / 32, nf12), 256, GU_KPAD, st_fast>>>(
+                        d_e8_xi8, d_e8_xsc, g24_fast.d_xsum, g24_fast.d_p4, d_fast_ptrs,
+                        PG24SlotLayout::UP_OFF, PG24SlotLayout::GU_PLANE_SZ, PG24SlotLayout::GU_SC_OFF,
+                        d_e8_u, F_exp, PG24SlotLayout::GU_NOCT, 1, gmul);
+                    g24_mid_inv_swiglu_fwd_quant_kernel<<<nf12, 256, (2 * F_exp + 16) * 4, st_fast>>>(
+                        d_e8_g, d_e8_u, d_e8_xi8, d_e8_xsc, g24_fast.d_xsum, F_exp, DN_KPAD, clamp_exp, g24_clip_prod(),
+                        g24_seed_c(ml, 0), g24_seed_c(ml, 1), g24_seed_r(ml, 2));
+                    pg24_gemv_b1_ptrs_kernel<4, 3><<<dim3((D + 63) / 64, nf12), 256, DN_KPAD, st_fast>>>(
+                        d_e8_xi8, d_e8_xsc, g24_fast.d_xsum, g24_fast.d_p4, d_fast_ptrs,
+                        PG24SlotLayout::DOWN_OFF, PG24SlotLayout::DN_PLANE_SZ, PG24SlotLayout::DN_SC_OFF,
+                        d_e8_d, D, PG24SlotLayout::DN_NOCT, nf12, gmul);
+                    g24_weighted_inv_fwht256_kernel<<<1, 256, D * 4, st_fast>>>(d_e8_d, d_fast_w, d_tsd_moe_out + (size_t)b * D, nf12, D, g24_seed_c(ml, 2));
+                } else if (n_fast > 0 || nf12 > 0) {
+                    int ntot = n_fast + nf12;
+                    for (int j = 0; j < nf12; ++j) { hp_fast[n_fast + j] = f12_ptrs_b[b][j]; hw_fast[n_fast + j] = f12_w_b[b][j]; }
+                    YOGO_CUDA_CHECK(cudaMemcpyAsync(d_fast_ptrs, hp_fast, ntot * sizeof(uint8_t*), cudaMemcpyHostToDevice, st_fast));
+                    YOGO_CUDA_CHECK(cudaMemcpyAsync(d_fast_w, hw_fast, ntot * 4, cudaMemcpyHostToDevice, st_fast));
                     e8_fwht_quant_kernel<<<1, 256, (D + 8) * 4, st_fast>>>(nb, d_e8_xi8, d_e8_xsc, D);
-                    glm5_e8_gemv_ptrs_kernel<<<dim3((F_exp + 15) / 16, n_fast), 128, smem_g, st_fast>>>(d_e8_xi8, d_e8_xsc, d_fast_ptrs, Q_GATE_OFF, S_GATE_OFF, d_e8_g, F_exp, D, 1);
-                    glm5_e8_gemv_ptrs_kernel<<<dim3((F_exp + 15) / 16, n_fast), 128, smem_g, st_fast>>>(d_e8_xi8, d_e8_xsc, d_fast_ptrs, Q_UP_OFF, S_UP_OFF, d_e8_u, F_exp, D, 1);
-                    glm5_swiglu_clamp_kernel<<<(n_fast * F_exp) / 256, 256, 0, st_fast>>>(d_e8_g, d_e8_u, d_e8_g, n_fast * F_exp, clamp_exp);
-                    e8_fwht_quant_kernel<<<n_fast, 256, (F_exp + 8) * 4, st_fast>>>(d_e8_g, d_e8_xi8, d_e8_xsc, F_exp);
-                    glm5_e8_gemv_ptrs_kernel<<<dim3((D + 15) / 16, n_fast), 128, smem_d, st_fast>>>(d_e8_xi8, d_e8_xsc, d_fast_ptrs, Q_DOWN_OFF, S_DOWN_OFF, d_e8_d, D, F_exp, n_fast);
-                    glm5_moe_weighted_add_kernel<<<D / 256, 256, 0, st_fast>>>(d_e8_d, d_fast_w, d_tsd_moe_out + (size_t)b * D, n_fast, D, false);
+                    int smem_g12 = (D / 4) * 4 + 384, smem_d12 = (F_exp / 4) * 4 + 384;
+                    float e12_sc = e8_cpu.e12_scale_mul;
+                    if (n_fast > 0) {
+                        glm5_e8_gemv_ptrs_kernel<<<dim3((F_exp + 15) / 16, n_fast), 128, smem_g, st_fast>>>(d_e8_xi8, d_e8_xsc, d_fast_ptrs, Q_GATE_OFF, S_GATE_OFF, d_e8_g, F_exp, D, 1);
+                        glm5_e8_gemv_ptrs_kernel<<<dim3((F_exp + 15) / 16, n_fast), 128, smem_g, st_fast>>>(d_e8_xi8, d_e8_xsc, d_fast_ptrs, Q_UP_OFF, S_UP_OFF, d_e8_u, F_exp, D, 1);
+                    }
+                    if (nf12 > 0) {
+                        glm5_e12_gemv_ptrs_kernel<<<dim3((F_exp + 15) / 16, nf12), 128, smem_g12, st_fast>>>(d_e8_xi8, d_e8_xsc, df_e12_lut, d_fast_ptrs + n_fast, E12SlotLayout::Q_GATE_OFF, E12SlotLayout::S_GATE_OFF, d_e8_g + (size_t)n_fast * F_exp, F_exp, D, 1, e12_sc);
+                        glm5_e12_gemv_ptrs_kernel<<<dim3((F_exp + 15) / 16, nf12), 128, smem_g12, st_fast>>>(d_e8_xi8, d_e8_xsc, df_e12_lut, d_fast_ptrs + n_fast, E12SlotLayout::Q_UP_OFF, E12SlotLayout::S_UP_OFF, d_e8_u + (size_t)n_fast * F_exp, F_exp, D, 1, e12_sc);
+                    }
+                    glm5_swiglu_clamp_kernel<<<(ntot * F_exp) / 256, 256, 0, st_fast>>>(d_e8_g, d_e8_u, d_e8_g, ntot * F_exp, clamp_exp);
+                    e8_fwht_quant_kernel<<<ntot, 256, (F_exp + 8) * 4, st_fast>>>(d_e8_g, d_e8_xi8, d_e8_xsc, F_exp);
+                    if (n_fast > 0) {
+                        glm5_e8_gemv_ptrs_kernel<<<dim3((D + 15) / 16, n_fast), 128, smem_d, st_fast>>>(d_e8_xi8, d_e8_xsc, d_fast_ptrs, Q_DOWN_OFF, S_DOWN_OFF, d_e8_d, D, F_exp, n_fast);
+                    }
+                    if (nf12 > 0) {
+                        glm5_e12_gemv_ptrs_kernel<<<dim3((D + 15) / 16, nf12), 128, smem_d12, st_fast>>>(d_e8_xi8 + (size_t)n_fast * F_exp, d_e8_xsc + n_fast, df_e12_lut, d_fast_ptrs + n_fast, E12SlotLayout::Q_DOWN_OFF, E12SlotLayout::S_DOWN_OFF, d_e8_d + (size_t)n_fast * D, D, F_exp, nf12, e12_sc);
+                    }
+                    glm5_moe_weighted_add_kernel<<<D / 256, 256, 0, st_fast>>>(d_e8_d, d_fast_w, d_tsd_moe_out + (size_t)b * D, ntot, D, false);
                 } else {
                     cudaMemsetAsync(d_tsd_moe_out + (size_t)b * D, 0, D * 4, st_fast);
                 }
@@ -3456,9 +4952,14 @@ struct Glm5NextEngine {
                 glm5_add_inplace_kernel<<<(B * D) / 256, 256, 0, st_fast>>>(d_tsd_moe_out, d_y_cpu_batch, B * D);
             }
             glm5_add_inplace_kernel<<<(B * D) / 256, 256, 0, st_fast>>>(d_tsd_moe_out, d_tsd_proj, B * D);
-            glm5_hc_post_kernel<<<dim3(D / 256, B), 256, 0, st_fast>>>(
-                d_tsd_moe_out, d_tsd_x_hc, d_tsd_post, d_tsd_comb, d_tsd_x_hc_out, D);
-            std::swap(d_tsd_x_hc, d_tsd_x_hc_out);
+            if (use_bgraph) {
+                glm5_hc_post_kernel<<<dim3(D / 256, B), 256, 0, st_fast>>>(
+                    d_tsd_moe_out, d_tsd_x_hc_out, d_tsd_post, d_tsd_comb, d_tsd_x_hc, D);
+            } else {
+                glm5_hc_post_kernel<<<dim3(D / 256, B), 256, 0, st_fast>>>(
+                    d_tsd_moe_out, d_tsd_x_hc, d_tsd_post, d_tsd_comb, d_tsd_x_hc_out, D);
+                std::swap(d_tsd_x_hc, d_tsd_x_hc_out);
+            }
 
             // Safe dynamic cache promotion (only promote loaded VRAM/RAM/staged experts, never skipped NVMe!)
             static const bool no_promo = (std::getenv("GLM5_NO_PROMO") != nullptr);
@@ -3524,8 +5025,13 @@ struct Glm5NextEngine {
             int bi = 0;
             const float* vb = h_val + b * 32;
             const int32_t* ib = h_id + b * 32;
+            memcpy(last_batch_top_val[b], vb, 32 * sizeof(float));
+            memcpy(last_batch_top_id[b],  ib, 32 * sizeof(int32_t));
             for (int i = 1; i < 32; ++i) if (vb[i] > vb[bi]) bi = i;
             out_toks[b] = ib[bi];
+        }
+        if (opt.async_sieve_cap > 0) {
+            run_online_sieve_swaps(opt.async_sieve_cap);
         }
         if (vprof) {
             vp_lm = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lm0).count();
@@ -3569,6 +5075,9 @@ struct Glm5NextEngine {
                 mtp_layer.d_idx_pooled, (n_kv / idx_kpool) - 1, idx_dim);
         }
     }
+
+    float last_mtp_p1 = 1.0f;
+    float mtp_rdte_tau = 0.0f;
 
     int mtp_draft_step(int tok_next, const float* d_h_in, float* d_h_out, int mtp_pos) {
         cudaSetDevice(dev_fast);
@@ -3629,24 +5138,31 @@ struct Glm5NextEngine {
         glm5_rms_norm_kernel<<<1, 256, 0, st_fast>>>(d_mtp_cur, ly.d_ffn_norm, d_norm, D, rms_eps);
         f32_gemv(ly.d_router, d_norm, d_rlogits, E, D);
         glm5_router_topk8_sigmoid_kernel<<<1, 256, 0, st_fast>>>(
-            d_rlogits, ly.d_exp_probs_b, d_eids, d_ew, E, K_used, exp_w_scale, exp_w_norm);
+            d_rlogits, ly.d_exp_probs_b, nullptr, nullptr, d_eids, d_ew, E, K_used, exp_w_scale, exp_w_norm);
         YOGO_CUDA_CHECK(cudaMemcpyAsync(h_eids, d_eids, K_used * 4, cudaMemcpyDeviceToHost, st_fast));
         YOGO_CUDA_CHECK(cudaMemcpyAsync(h_ew,   d_ew,   K_used * 4, cudaMemcpyDeviceToHost, st_fast));
         YOGO_CUDA_CHECK(cudaMemcpyAsync(h_xn_pin, d_norm, (size_t)D * 4, cudaMemcpyDeviceToHost, st_fast));
-        // Overlap shared expert on GPU 0 WHILE CPU runs 8 fused E8-12b experts (~2.2 ms on 8 physical cores!)
+        YOGO_CUDA_CHECK(cudaEventRecord(ev_xn_ready, st_fast));
+        // Launch shared expert on GPU 0 BEFORE waiting on ev_xn_ready so GPU 0 + CPU AVX2 truly overlap!
         last_qx_ptr = nullptr;
         gemv(ly.sh_gate, d_norm, d_ff_g);
         gemv(ly.sh_up,   d_norm, d_ff_u);
         glm5_swiglu_clamp_kernel<<<F_exp / 256, 256, 0, st_fast>>>(d_ff_g, d_ff_u, d_ff_a, F_exp, clamp_shexp);
         last_qx_ptr = nullptr;
         gemv(ly.sh_down, d_ff_a, d_shexp_out);
-        cudaStreamSynchronize(st_fast);
+        cudaStreamQuery(st_fast);
+        while (cudaEventQuery(ev_xn_ready) == cudaErrorNotReady) _mm_pause();
 
-        // Run all 8 MTP E8-12b experts in 1 single fused parallel burst (1 expert per physical Zen 3 core!)
+        // Run MTP E8-12b experts in parallel across CPU cores (optional draft-only RDTE has ZERO effect on target exactness!)
         float cpu_xsc = 0.0f;
         cpu_fwht_quant_i16(h_xn_pin, cpu_fwht_tmp.data(), cpu_x16.data(), cpu_xsc, D);
+        float mtp_wsum = 0.0f;
+        for (int k = 0; k < K_used; ++k) mtp_wsum += h_ew[k];
+        int mtp_kept[8], n_mtp_kept = 0;
         jobs.clear();
         for (int k = 0; k < K_used; ++k) {
+            if (mtp_rdte_tau > 0.0f && (h_ew[k] / std::max(1e-6f, mtp_wsum)) < mtp_rdte_tau) continue;
+            mtp_kept[n_mtp_kept++] = k;
             ChunkJob jf{};
             jf.kind = 3;
             jf.is_e12 = true;
@@ -3657,11 +5173,12 @@ struct Glm5NextEngine {
             jf.y_ptrs[0]   = cpu_d.data() + (size_t)k * D;
             jobs.push_back(jf);
         }
-        run_io_jobs();
+        if (!jobs.empty()) run_io_jobs();
         int pr_slot = (ptr_ring_idx++) & (PTR_RING - 1);
         float* h_y_cpu = h_y_cpu_ring + (size_t)pr_slot * D;
         memset(h_y_cpu, 0, (size_t)D * 4);
-        for (int k = 0; k < K_used; ++k) {
+        for (int ki = 0; ki < n_mtp_kept; ++ki) {
+            int k = mtp_kept[ki];
             float wk = h_ew[k];
             const float* src = cpu_d.data() + (size_t)k * D;
             for (int j = 0; j < D; ++j) h_y_cpu[j] += wk * src[j];
@@ -3679,9 +5196,51 @@ struct Glm5NextEngine {
         YOGO_CUDA_CHECK(cudaMemcpyAsync(h_val, d_top_val, 32 * 4, cudaMemcpyDeviceToHost, st_fast));
         YOGO_CUDA_CHECK(cudaMemcpyAsync(h_id,  d_top_id,  32 * 4, cudaMemcpyDeviceToHost, st_fast));
         cudaStreamSynchronize(st_fast);
+        memcpy(last_mtp_top_val, h_val, 32 * sizeof(float));
+        memcpy(last_mtp_top_id,  h_id,  32 * sizeof(int32_t));
         int bi = 0;
         for (int i = 1; i < 32; ++i) if (h_val[i] > h_val[bi]) bi = i;
+        float mx = h_val[bi], sm = 0.0f;
+        for (int i = 0; i < 32; ++i) sm += expf(h_val[i] - mx);
+        last_mtp_p1 = 1.0f / std::max(1e-9f, sm);
         return h_id[bi];
+    }
+
+    // Build exact top-32 temperature + top-p + repeat-penalty probability table for lossless speculative sampling!
+    static void build_top32_dist(const float* top_val, const int32_t* top_id,
+                                 float temperature, float top_p,
+                                 const std::vector<int>& recent_tokens, float rep_penalty,
+                                 int32_t out_ids[32], float out_probs[32]) {
+        std::pair<float, int32_t> cands[32];
+        for (int i = 0; i < 32; ++i) {
+            float v = top_val[i];
+            int32_t id = top_id[i];
+            if (rep_penalty > 1.0f && !recent_tokens.empty()) {
+                for (int r : recent_tokens) {
+                    if (r == id) { v = (v > 0.0f) ? (v / rep_penalty) : (v * rep_penalty); break; }
+                }
+            }
+            cands[i] = {v, id};
+        }
+        std::sort(cands, cands + 32, [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (int i = 0; i < 32; ++i) { out_ids[i] = cands[i].second; out_probs[i] = 0.0f; }
+        if (temperature <= 1e-4f) { out_probs[0] = 1.0f; return; }
+        float max_v = cands[0].first, sum = 0.0f;
+        for (int i = 0; i < 32; ++i) { out_probs[i] = std::exp((cands[i].first - max_v) / temperature); sum += out_probs[i]; }
+        float inv = 1.0f / std::max(sum, 1e-12f);
+        for (int i = 0; i < 32; ++i) out_probs[i] *= inv;
+        float cum = 0.0f; int cut = 32;
+        for (int i = 0; i < 32; ++i) { cum += out_probs[i]; if (cum >= top_p) { cut = i + 1; break; } }
+        float inv_c = 1.0f / std::max(cum, 1e-12f);
+        for (int i = 0; i < cut; ++i) out_probs[i] *= inv_c;
+        for (int i = cut; i < 32; ++i) out_probs[i] = 0.0f;
+    }
+
+    static int sample_dist32(const int32_t ids[32], const float probs[32], std::mt19937& rng) {
+        std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+        float r = dist(rng), acc = 0.0f;
+        for (int i = 0; i < 32; ++i) { acc += probs[i]; if (r <= acc) return ids[i]; }
+        return ids[0];
     }
 
     // Top-32 nucleus + temperature + gentle repeat-penalty sampler for crisp interactive chat
@@ -3779,17 +5338,18 @@ struct Glm5NextEngine {
         double tok_s = stats.tokens / std::max(1e-6, stats.total_ms / 1000.0);
         double pcie_gbs = (stats.pcie_in_bytes / 1e9) / std::max(1e-6, stats.total_ms / 1000.0);
         double nvme_mbs = (stats.nvme_bytes / 1e6) / std::max(1e-6, stats.nvme_ms / 1000.0);
-        printf("\n[%s] %llu tok | %.2f tok/s | %.1f ms/tok (dense %.1f | moe %.1f | nvme %.1f)\n",
+        printf("\n[%s] %llu tok | %.2f tok/s | %.1f ms/tok (dense %.1f | moe %.1f | swap %.1f | nvme %.1f)\n",
                label, (unsigned long long)stats.tokens, tok_s, stats.total_ms / n,
-               stats.dense_ms / n, stats.moe_ms / n, stats.nvme_ms / n);
+               stats.dense_ms / n, stats.moe_ms / n, stats.swap_ms / n, stats.nvme_ms / n);
         if (total_exp > 0) {
-            printf("  Hits: vault=%.1f%% dyn=%.1f%% (VRAM=%.1f%%) | Miss: RAM=%.1f%% NVMe=%.1f%% | CORG=%.1f%%\n",
+            printf("  Hits: vault=%.1f%% dyn=%.1f%% (VRAM=%.1f%%) | Miss: RAM=%.1f%% NVMe=%.1f%% | CORG=%.1f%% | Swaps=%.1f/tok\n",
                    100.0 * stats.hits_vault / total_exp,
                    100.0 * stats.hits_dyn / total_exp,
                    100.0 * (stats.hits_vault + stats.hits_dyn) / total_exp,
                    100.0 * stats.misses_ram / total_exp,
                    100.0 * stats.misses_nvme / total_exp,
-                   100.0 * stats.skipped_corg / total_exp);
+                   100.0 * stats.skipped_corg / total_exp,
+                   (double)stats.online_swaps / n);
             printf("  PCIe IN: %.2f GB/s | NVMe read: %.0f MB/s (%.1f MB/tok) | clean_drop=100.0%%\n",
                    pcie_gbs, nvme_mbs, (stats.nvme_bytes / 1e6) / n);
         }

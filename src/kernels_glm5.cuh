@@ -311,6 +311,107 @@ __global__ void gemm_q8_0_soa_kernel(
     }
 }
 
+// ============================================================================
+// 1c. Coalesced Q4_0 SoA GEMV & Batched GEMM (18 B / 32 weights = 4.50 bpw!)
+// Cuts 6.68 GiB dense trunk -> ~3.9 GiB (frees ~2.7 GiB on GPU 0 + -10 ms/tok!)
+// Layout per 32-weight block: uint4 (byte j: lo=w[j]+8, hi=w[j+16]+8) + half d
+// ============================================================================
+__global__ void gemv_q4_0_soa_dp4a_kernel(
+    const uint4*  __restrict__ W_q4,  // [M, K/32] (16 B per 32 weights, 128-bit coalesced!)
+    const half*   __restrict__ W_d4,  // [M, K/32] ( 2 B fp16 scale per 32 weights)
+    const int8_t* __restrict__ xq,    // [K]
+    const float*  __restrict__ xs,    // [K/32]
+    float*        __restrict__ y,     // [M]
+    int M, int K
+) {
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 8 + wid;
+    if (row >= M) return;
+
+    int nb = K >> 5; // K / 32
+    const uint4* rq = W_q4 + (size_t)row * nb;
+    const half*  rd = W_d4 + (size_t)row * nb;
+    const uint4* xq4 = reinterpret_cast<const uint4*>(xq);
+    float acc = 0.0f;
+
+    auto lo_i8 = [](uint32_t v) -> int32_t {
+        return (int32_t)((((v & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+    };
+    auto hi_i8 = [](uint32_t v) -> int32_t {
+        return (int32_t)(((((v >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+    };
+
+    #pragma unroll 2
+    for (int b = lane; b < nb; b += 32) {
+        uint4 w  = __ldg(rq + b);
+        float wd = __half2float(__ldg(rd + b));
+        uint4 x0 = __ldg(xq4 + (b << 1) + 0);
+        uint4 x1 = __ldg(xq4 + (b << 1) + 1);
+        int32_t dot = __dp4a(lo_i8(w.x), (int32_t)x0.x,
+                      __dp4a(lo_i8(w.y), (int32_t)x0.y,
+                      __dp4a(lo_i8(w.z), (int32_t)x0.z,
+                      __dp4a(lo_i8(w.w), (int32_t)x0.w, 0))));
+        dot = __dp4a(hi_i8(w.x), (int32_t)x1.x,
+              __dp4a(hi_i8(w.y), (int32_t)x1.y,
+              __dp4a(hi_i8(w.z), (int32_t)x1.z,
+              __dp4a(hi_i8(w.w), (int32_t)x1.w, dot))));
+        acc += (float)dot * (wd * __ldg(xs + b));
+    }
+
+    acc = warp_sum(acc);
+    if (lane == 0) y[row] = acc;
+}
+
+__global__ void gemm_q4_0_soa_dp4a_kernel(
+    const uint4*  __restrict__ W_q4,
+    const half*   __restrict__ W_d4,
+    const int8_t* __restrict__ xq, // [B, K]
+    const float*  __restrict__ xs, // [B, K/32]
+    float*        __restrict__ y,  // [B, M]
+    int M, int K, int B
+) {
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 8 + wid;
+    if (row >= M) return;
+
+    int nb  = K >> 5;
+    int k16 = K >> 4;
+    const uint4* rq = W_q4 + (size_t)row * nb;
+    const half*  rd = W_d4 + (size_t)row * nb;
+    const uint4* xq4 = reinterpret_cast<const uint4*>(xq);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    auto lo_i8 = [](uint32_t v) -> int32_t {
+        return (int32_t)((((v & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+    };
+    auto hi_i8 = [](uint32_t v) -> int32_t {
+        return (int32_t)(((((v >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+    };
+
+    for (int b = lane; b < nb; b += 32) {
+        uint4 w  = __ldg(rq + b);
+        float wd = __half2float(__ldg(rd + b));
+        int32_t lx = lo_i8(w.x), ly = lo_i8(w.y), lz = lo_i8(w.z), lw = lo_i8(w.w);
+        int32_t hx = hi_i8(w.x), hy = hi_i8(w.y), hz = hi_i8(w.z), hw = hi_i8(w.w);
+        for (int bi = 0; bi < B; ++bi) {
+            const uint4* xbi = xq4 + (size_t)bi * k16 + (b << 1);
+            uint4 x0 = __ldg(xbi + 0);
+            uint4 x1 = __ldg(xbi + 1);
+            int32_t dot = __dp4a(lx, (int32_t)x0.x, __dp4a(ly, (int32_t)x0.y,
+                          __dp4a(lz, (int32_t)x0.z, __dp4a(lw, (int32_t)x0.w, 0))));
+            dot = __dp4a(hx, (int32_t)x1.x, __dp4a(hy, (int32_t)x1.y,
+                  __dp4a(hz, (int32_t)x1.z, __dp4a(hw, (int32_t)x1.w, dot))));
+            acc[bi] += (float)dot * (wd * __ldg(xs + (size_t)bi * nb + b));
+        }
+    }
+    for (int bi = 0; bi < B; ++bi) {
+        float s = warp_sum(acc[bi]);
+        if (lane == 0) y[(size_t)bi * M + row] = s;
+    }
+}
+
 // Host Q6_K row dequant (keeps 496 MiB token_embd off VRAM!)
 inline void dequant_q6_k_row_host(const uint8_t* row_raw, int K, float* out) {
     int nb = K >> 8;
@@ -952,10 +1053,16 @@ __global__ void glm5_mla_attn_latent_kernel(
 
 // ============================================================================
 // 6. GLM-5.3 Router (288 experts, sigmoid + bias select, unbiased norm*2.5)
+//    Supports Specialist-Protected Sieve-Gravity:
+//    Top-`prot` slots (k < *d_prot_k) select from EXACT unbiased scores (s_exact),
+//    protecting dominant cold specialists unconditionally, while tail slots (k >= prot)
+//    select from gravity-biased scores (s_exact + grav_bias). Weights are ALWAYS exact s_p!
 // ============================================================================
 __global__ void glm5_router_topk8_sigmoid_kernel(
     const float* __restrict__ logits,     // [B, 288]
-    const float* __restrict__ probs_bias, // [288]
+    const float* __restrict__ probs_bias, // [288]  (exact model bias)
+    const float* __restrict__ grav_bias,  // [288]  (+delta on VRAM, 0 on RAM; or nullptr)
+    const int32_t* __restrict__ d_prot_k, // [1]    (# of top exact specialists to protect; or nullptr)
     int32_t*     __restrict__ out_ids,    // [B, 8]
     float*       __restrict__ out_weights,// [B, 8]
     int n_expert, int k_used, float scale, bool norm_w
@@ -965,21 +1072,29 @@ __global__ void glm5_router_topk8_sigmoid_kernel(
     out_ids     += (size_t)bi * k_used;
     out_weights += (size_t)bi * k_used;
     __shared__ float s_p[512];
-    __shared__ float s_sel[512];
+    __shared__ float s_exact[512];
+    __shared__ float s_grav[512];
     int tid = threadIdx.x;
+    int raw_prot = (grav_bias && d_prot_k) ? (*d_prot_k) : 0;
+    bool prop_mode = (raw_prot < 0);
+    int prot = prop_mode ? ((-raw_prot) - 1) : raw_prot;
     for (int i = tid; i < n_expert; i += blockDim.x) {
         float p = 1.0f / (1.0f + expf(-logits[i]));
         s_p[i] = p;
-        s_sel[i] = probs_bias ? (p + probs_bias[i]) : p;
+        float ex = probs_bias ? (p + probs_bias[i]) : p;
+        float gb = grav_bias ? grav_bias[i] : 0.0f;
+        s_exact[i] = ex;
+        s_grav[i]  = ex + (prop_mode ? (p * gb) : gb);
     }
     __syncthreads();
     if (tid < 32) {
         float wsum = 0.0f;
         for (int k = 0; k < k_used; ++k) {
+            const float* src = (k < prot) ? s_exact : s_grav;
             float bv = -1e30f;
             int bi = 0;
             for (int i = tid; i < n_expert; i += 32) {
-                float v = s_sel[i];
+                float v = src[i];
                 if (v > bv) { bv = v; bi = i; }
             }
             #pragma unroll
@@ -992,7 +1107,8 @@ __global__ void glm5_router_topk8_sigmoid_kernel(
                 out_ids[k] = bi;
                 out_weights[k] = s_p[bi];
                 wsum += s_p[bi];
-                s_sel[bi] = -1e30f;
+                s_exact[bi] = -1e30f;
+                s_grav[bi]  = -1e30f;
             }
             __syncwarp();
         }
@@ -1143,6 +1259,37 @@ __global__ void glm5_moe_weighted_add_kernel(
     float s = accumulate ? out[j] : 0.0f;
     for (int b = 0; b < n_batch; ++b) s += expert_outs[(size_t)b * D + j] * weights[b];
     out[j] = s;
+}
+
+// Fused KDA rollback snapshot (replaces 8 cudaMemcpyAsync calls per token per KDA layer with 1 tiny kernel!)
+// Grid((D_inner * 4 + 255) / 256), Block(256)
+__global__ void glm5_save_kda_step_kernel(
+    const float* __restrict__ qb,
+    const float* __restrict__ kb,
+    const float* __restrict__ vb,
+    const float* __restrict__ g1b,
+    const float* __restrict__ betab,
+    const float* __restrict__ conv_q,
+    const float* __restrict__ conv_k,
+    const float* __restrict__ conv_v,
+    float*       __restrict__ sp,
+    float*       __restrict__ cp,
+    int D_inner, int H
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int conv_f = D_inner * 3;
+    if (i < D_inner) {
+        sp[0 * D_inner + i] = qb[i];
+        sp[1 * D_inner + i] = kb[i];
+        sp[2 * D_inner + i] = vb[i];
+        sp[3 * D_inner + i] = g1b[i];
+        if (i < H) sp[4 * D_inner + i] = betab[i];
+    }
+    if (i < conv_f) {
+        cp[0 * conv_f + i] = conv_q[i];
+        cp[1 * conv_f + i] = conv_k[i];
+        cp[2 * conv_f + i] = conv_v[i];
+    }
 }
 
 } // namespace yogo

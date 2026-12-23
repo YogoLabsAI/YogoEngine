@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Sieve-Gravity and the Regime-Flip Theorem: 40+ tok/s 397B MoE Inference on Consumer Hardware</title>
+<style>
+  @page {
+    size: letter;
+    margin: 0.62in 0.70in 0.65in 0.70in;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif;
+    color: #0d1016;
+    background: #ffffff;
+    font-size: 9.5pt;
+    line-height: 1.46;
+    margin: 0;
+  }
+  .masthead {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border-bottom: 1.5px solid #0d1016;
+    padding-bottom: 7px;
+    margin-bottom: 14px;
+    font-size: 8.3pt;
+    color: #4b515c;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+  .masthead strong { color: #3552d6; font-weight: 700; }
+  h1.title {
+    font-size: 17.5pt;
+    line-height: 1.18;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    margin: 0 0 7px 0;
+    color: #0d1016;
+  }
+  .meta { font-size: 8.8pt; color: #4b515c; margin-bottom: 12px; }
+  .meta strong { color: #0d1016; }
+  .abstract {
+    background: #f6f7f9;
+    border-left: 3.5px solid #3552d6;
+    padding: 10px 13px;
+    margin: 0 0 12px 0;
+    border-radius: 0 4px 4px 0;
+  }
+  .abstract-label {
+    font-size: 7.8pt;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    color: #3552d6;
+    margin-bottom: 4px;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+    margin: 10px 0 13px 0;
+  }
+  .kpi {
+    border: 1px solid #dfe3ea;
+    background: #f9fafc;
+    border-radius: 4px;
+    padding: 7px 9px;
+  }
+  .kpi .v { font-family: Consolas, monospace; font-size: 12.5pt; font-weight: 700; color: #3552d6; }
+  .kpi .l { font-size: 7.4pt; color: #4b515c; margin-top: 2px; line-height: 1.3; }
+  .fig-box { margin: 11px 0 13px 0; page-break-inside: avoid; }
+  .fig-box img { width: 100%; display: block; border: 1px solid #dfe3ea; border-radius: 4px; background: #0b1020; }
+  .caption { font-size: 8.1pt; color: #4b515c; margin-top: 4px; line-height: 1.38; }
+  .caption strong { color: #0d1016; }
+  h2 {
+    font-size: 11.6pt;
+    font-weight: 700;
+    color: #0d1016;
+    margin: 15px 0 6px 0;
+    padding-bottom: 3px;
+    border-bottom: 1px solid #e3e5ea;
+    page-break-after: avoid;
+  }
+  h3 { font-size: 9.8pt; font-weight: 700; color: #3552d6; margin: 10px 0 4px 0; page-break-after: avoid; }
+  p { margin: 0 0 7px 0; text-align: left; }
+  ul, ol { margin: 4px 0 8px 18px; padding: 0; }
+  li { margin: 2.5px 0; }
+  code {
+    font-family: Consolas, "JetBrains Mono", monospace;
+    font-size: 8.3pt;
+    background: #f1f3f8;
+    padding: 1px 3.5px;
+    border-radius: 3px;
+    color: #0d1016;
+  }
+  .eq {
+    background: #f8f9fc;
+    border: 1px solid #e3e5ea;
+    border-radius: 4px;
+    padding: 6px 11px;
+    margin: 6px 0 8px 0;
+    font-family: Consolas, "JetBrains Mono", monospace;
+    font-size: 8.4pt;
+    color: #0d1016;
+    text-align: center;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 8px 0 10px 0;
+    font-size: 7.9pt;
+    page-break-inside: avoid;
+  }
+  th, td { border: 1px solid #dfe3ea; padding: 4.5px 6px; text-align: left; }
+  th { background: #f3f5fa; color: #0d1016; font-weight: 700; }
+  td.num, th.num { text-align: right; font-family: Consolas, monospace; }
+  tr.hl td { background: #eef1fd; font-weight: 600; }
+  .callout {
+    background: #eef1fd;
+    border: 1px solid #c7d2fe;
+    border-radius: 4px;
+    padding: 7px 10px;
+    margin: 8px 0 10px 0;
+    font-size: 8.6pt;
+  }
+  .callout strong { color: #1e3a8a; }
+  pre {
+    background: #0b0d12;
+    color: #e8eaf0;
+    padding: 8px 10px;
+    border-radius: 5px;
+    font-family: Consolas, "JetBrains Mono", monospace;
+    font-size: 7.7pt;
+    line-height: 1.42;
+    white-space: pre-wrap;
+    word-break: break-word;
+    margin: 7px 0 9px 0;
+    page-break-inside: avoid;
+  }
+  .refs { font-size: 8.0pt; line-height: 1.4; color: #374151; }
+  .refs li { margin: 3px 0; }
+</style>
+</head>
+<body>
+
+<div class="masthead">
+  <span><strong>Yogo Labs Research</strong> · Technical Report YL-2026-04</span>
+  <span>December 2026 · MIT Open Source</span>
+</div>
+
+<h1 class="title">Sieve-Gravity and the Regime-Flip Theorem: 40+ tok/s 397B MoE Inference on Consumer Hardware with Zero SSD Streaming</h1>
+
+<div class="meta">
+  <strong>Authors:</strong> Yogo Labs Research (Independent Systems &amp; AI Security Lab)<br />
+  <strong>Hardware Under Test:</strong> RTX 3080 Ti 12 GiB (200W cap) + RTX 3060 12 GiB (120W cap) + Ryzen 7 5800X + 64 GiB DDR4 · <strong>Code:</strong> <code>github.com/YogoLabsAI/YogoEngine</code>
+</div>
+
+<div class="abstract">
+  <div class="abstract-label">Abstract</div>
+  Offloaded Mixture-of-Experts (MoE) inference on consumer desktops suffers from two compounding walls: (1) memory capacity, where 300B to 400B parameter models spill onto NVMe SSDs or stall on DDR4 RAM bandwidth at 6 to 8 tok/s, and (2) <em>Speculative MoE Union Explosion</em>, where verifying <i>B=4</i> speculative tokens activates 3x to 4x more unique cold experts in host RAM, causing speculative decoding to run slower than batch-size 1 (<code>0.74x</code> measured on 320B prose). We show that this wall is not fundamental, but a <strong>bandwidth phase boundary</strong>. By combining (i) <strong>Progressive Golay-24 Lattice Compression (<code>P-G24</code>, 1.50 bpw)</strong> with a bit-exact Fused-3P INT8 <code>dp4a</code> GPU kernel (<code>2.11x</code> faster on RTX 3060), (ii) a zero-training <strong>Predictive Prompt Sieve</strong>, and (iii) <strong><code>Sieve-Gravity</code></strong> (a selection-only additive router bias applied strictly to VRAM-resident experts while preserving 100% unbiased expert weights and 0% expert dropping), live VRAM hit rates jump from <code>19.1%</code> to <code>86.5-90.5%</code> from just <code>20.3%</code> VRAM capacity (<code>8.52x</code> fewer cold RAM misses). Crossing the ~85% hit-rate phase boundary collapses cold RAM verification traffic below 1 expert per layer, hiding host execution behind GPU compute and flipping Native Multi-Token Prediction (MTP, <i>K=3</i>) into <strong>Regime II Acceleration</strong>. Live on <strong><code>Qwen3.5-397B-A17B</code></strong> (30,720 experts, 72.07 GiB packed, 0.00 GiB SSD), our standalone engine reaches <strong>40.05 to 45.16 tok/s</strong> matched 4-prompt mean (<strong>5.21x to 5.87x</strong> vs static offload, <strong>53.20 tok/s</strong> peak) while delivering an explicit speed-vs-accuracy Pareto dial across 528 paired <code>HumanEval-164 + GSM8K-100</code> evaluations (<code>85.4% / 96.0%</code> exact control vs <code>80.5% / 91.0%</code> at <code>41.30 tok/s</code>, <code>4.71x</code> matched full-suite, <code>p=0.0024</code>, <code>93.6%</code> agreement). We validate cross-architecture universality on <strong><code>GLM-5.3-Flash 320B</code></strong> (Dual-GPU <code>35.49 tok/s</code> across <code>HumanEval-50 + GSM8K-50</code>; Single-12GB-GPU <code>24.65 tok/s</code> Zero-SSD) and <strong><code>OLMoE-1B-7B</code></strong> (zero shared expert, beating Static-Cache Gravity by <code>-1.14</code> WT2 PPL and <code>RDTE</code> expert dropping by <code>-7.23</code> WT2 PPL), and report three sharp negative laws delimiting our operating boundaries.
+</div>
+
+<div class="kpi-grid">
+  <div class="kpi"><div class="v">40.1 - 53.2</div><div class="l">tok/s on 397B <code>Qwen3.5</code> (5.2x-5.9x vs Static, 0% SSD)</div></div>
+  <div class="kpi"><div class="v">90.5% VRAM</div><div class="l">live hit rate from 20.3% VRAM capacity (8.52x fewer misses)</div></div>
+  <div class="kpi"><div class="v" id="pdf-kpi-acc">85.4% / 96.0%</div><div class="l" id="pdf-kpi-acc-lbl">1.50 bpw exact control on HE-164 &amp; GSM8K-100 (80.5%/91.0% @ 41.3 t/s)</div></div>
+  <div class="kpi"><div class="v">24.65 tok/s</div><div class="l">Single 12 GB GPU 320B Zero-SSD proof (1x RTX 3080 Ti)</div></div>
+</div>
+
+<div class="fig-box">
+  <img src="figures/regime_flip_hero.jpg" alt="Obsidian and Yogo Sapphire Editorial Illustration of The Regime-Flip Phase Boundary" style="max-height:1.95in; width:100%; object-fit:cover;" />
+  <div class="caption"><strong>Figure 1. Visual Concept (The Regime-Flip Phase Boundary).</strong> Four scattered speculative beams in Regime I (left) pass through the ~85% Yogo Sapphire phase boundary (center) and emerge as four coherent parallel GPU beams (right) with 0% SSD streaming and 0% expert dropping.</div>
+</div>
+
+<h2>1. Introduction &amp; The Offloaded Speculative MoE Wall</h2>
+<p>
+  Sparse Mixture-of-Experts (MoE) architectures dominate 2026 frontier open-weight models, including <code>Qwen3.5-397B-A17B</code> (397B total / 17B active, 60 layers, 512 experts/layer, top-10) and <code>GLM-5.3-Flash</code> (320B total, 42 MoE layers, 288 experts/layer, top-8). Despite small active FLOPs per token, storing 12,000 to 30,720 experts at 4-bit precision requires 140 to 225 GiB, exceeding consumer GPU VRAM by an order of magnitude.
+</p>
+<p>
+  When experts are offloaded to system DDR4 RAM, two bottlenecks compound. First, at <code>B=1</code> autoregressive decoding, ~80% of routed experts miss VRAM and execute over DDR4 memory bandwidth (~15 to 25 GB/s effective per active thread group), capping throughput at <code>6.2 to 7.7 tok/s</code>. Second, applying speculative decoding (drafting <i>K=3</i> tokens and verifying <i>B=4</i> tokens in parallel) triggers <strong>Speculative MoE Union Explosion</strong>: because each of the 4 verified tokens selects a distinct top-<i>K</i> set, the union of unique cold RAM experts per layer expands by <code>2.8x to 3.6x</code>. In our live 320B measurements, enabling Native MTP <i>K=3</i> with Prompt Sieve alone reduced long-prose throughput from <code>14.01 tok/s</code> to <code>10.41 tok/s</code> (<strong><code>0.74x</code> slowdown</strong>).
+</p>
+
+<h2>2. Progressive Golay-24 Lattice Compression (P-G24) &amp; Fused-3P GPU Kernels</h2>
+<p>
+  To eliminate NVMe SSD streaming entirely on 24 GiB VRAM + 64 GiB DDR4 desktops, we pack all routed MoE experts into <strong>Progressive Golay-24 (<code>P-G24</code>)</strong> at <strong><code>1.50 bits per weight</code></strong>. Each 24-dimensional weight block undergoes a deterministic layer-signed Walsh-Hadamard transform (FWHT-256) to equalize coordinate variance, followed by 3-plane progressive residual encoding using the extended binary Golay code <i>G<sub>24</sub></i> (4,096 codewords, minimum Hamming distance 8, 12 bits per plane with geometric plane ratios <code>16 : 12 : 9</code>).
+</p>
+<p>
+  On <code>Qwen3.5-397B-A17B</code> (<code>D=4096, F_exp=1024</code>), each expert occupies exactly <code>2,519,040 B</code> (<code>2.402 MiB</code>), packing all 30,720 experts from clean <code>MXFP4_MOE</code> (<code>MXFP4</code> gate/up, <code>Q5_K</code> down) into <strong><code>72.070 GiB</code></strong> (layer-0 cosine similarity <code>0.9052</code>, empirical SQNR <code>7.21 dB</code>). The Native MTP layer's 512 BF16 experts pack into <code>1.20 GiB</code> (cosine <code>0.9057</code>, SQNR <code>7.24 dB</code>). With a <code>5.55 GiB</code> <code>Q4_0 SoA</code> dense trunk (plus lossless <code>Q8_0</code> 248K LM head) on GPU 0, auto-sized VRAM holds <code>6,224</code> experts (<code>20.26%</code>: <code>1,691</code> GPU 0 Dyn + <code>4,533</code> GPU 1 Vault) and host RAM holds <code>24,496</code> experts (<code>57.47 GiB</code>), achieving <strong><code>0.00 GiB</code> NVMe I/O</strong> (~59.7 GiB total resident host RAM including embeddings and MTP).
+</p>
+<p>
+  <strong>Fused-3P INT8 <code>dp4a</code> Kernel (Negative Law #3):</strong> Because the three Golay planes carry fixed integer weights <code>16, 12, 9</code>, we fuse all three codeword lookups in registers as <code>w = 16*u0 + 12*u1 + 9*u2</code> in <code>[0..37]</code> (fitting in unsigned bytes) and accumulate 4 products per clock via Ampere INT8 <code>__dp4a</code> with zero register spills (64 registers). Microbenchmarked on RTX 3060 (42-layer <i>B=4</i> Vault workload, <code>benchmarks/bench_pg24_3060.cu</code>), Fused-3P cut Vault latency from <code>36.59 ms</code> to <strong><code>17.31 ms</code> (<code>2.11x</code>, <code>94.8 GB/s</code>, bit-exact <code>0.000e+00</code>)</strong>, outperforming Four-Russians 6-bit/4-bit SMEM LUTs (<code>30.2-46.8 ms</code>) and INT8 TensorCore <code>mma.sync.m16n8k32</code> (<code>33.6 ms</code>, bottlenecked by 264-byte uncoalesced row strides) by <code>1.75x to 2.70x</code>.
+</p>
+
+<h2>3. Prompt-Sieved Sieve-Gravity &amp; The Regime-Flip Theorem</h2>
+<p>
+  During prompt prefill, our zero-training <strong>Predictive Prompt Sieve</strong> records layer-normalized hard routing weights <i>H</i> and full-distribution soft routing probabilities <i>P</i> across all <i>E</i> experts, ranks all <i>L &times; E</i> experts via <code>S = 0.70 H + 0.30 P</code> (<code>0.55 H + 0.25 P + 0.20 pi</code> on GLM-5.3), and executes in-place 1-to-1 PCIe swaps to carve the prompt's active sub-brain <i>V<sub>l</sub></i> into GPU VRAM.
+</p>
+<p>
+  <strong><code>Sieve-Gravity</code> (0% Expert Dropping, 100% Unbiased Weights):</strong> During decode, we add a selection-only bias <code>delta &gt; 0</code> exclusively to VRAM-resident experts <code>e in V<sub>l</sub></code>, optionally protecting the top-<i>P</i> exact specialists unconditionally:
+</p>
+<div class="eq">
+  Select top-K via: &nbsp; s_sel(e) = z(e) + delta * I[e in V_l] &nbsp;&nbsp; (first P slots selected on raw z(e))<br />
+  Compute final weights UNBIASED: &nbsp; w(e) = p_raw(e) / sum_{j in TopK} p_raw(j), &nbsp; where p_raw = RouterProb(z)
+</div>
+<p>
+  Crucially, <code>delta</code> carries router-family units: on Softmax routers (<code>Qwen3.5-397B</code>, <code>OLMoE</code>), <code>delta = 1.0</code> operates in <strong>pre-softmax logit space</strong>, multiplying VRAM experts' unnormalized odds by <code>e<sup>1.0</sup> = 2.72x</code>. This flips the flatter lower tail (<code>k = 6..10</code>) into VRAM while allowing genuine cold specialists whose raw odds exceed VRAM by &gt;<code>2.72x</code> to execute at full 3P precision. On Sigmoid routers (<code>GLM-5.3</code>), <code>delta = 0.15</code> operates directly in post-sigmoid probability space <code>[0, 1]</code>.
+</p>
+<p>
+  <strong>The Regime-Flip Theorem:</strong> Let <i>T<sub>gpu</sub>(B)</i> be the GPU dense + VRAM-expert latency for a speculative verification batch of size <i>B = K + 1</i>, and let <i>T<sub>cpu</sub>(U<sub>cold</sub>(B))</i> be the host DDR4 AVX2 latency for the expected number of unique cold RAM experts <i>U<sub>cold</sub>(B)</i> per layer. Because GPU and CPU execute concurrently per layer, step latency is <code>max(T<sub>gpu</sub>(B), T<sub>cpu</sub>(U<sub>cold</sub>(B)))</code>. Below the critical VRAM hit-rate threshold <i>h* &approx; 85%</i> (<strong>Regime I</strong>), <i>T<sub>cpu</sub>(U<sub>cold</sub>(B)) &gt; T<sub>gpu</sub>(B)</i> grows roughly linearly with <i>B</i>, cancelling or reversing speculative gains. Once <code>Sieve-Gravity</code> raises <i>h &gt; h*</i> (<strong>Regime II</strong>), <i>U<sub>cold</sub>(B)</i> drops to ~1 to 2 experts per layer so <i>T<sub>cpu</sub> &le; T<sub>gpu</sub>(B)</i> hides completely behind GPU compute, unlocking near-full speculative speedup <code>E[tokens/round] &times; (T<sub>gpu</sub>(1) / T<sub>gpu</sub>(B))</code>.
+</p>
+
+<div class="fig-box">
+  <img src="figures/fig1_regime_flip_architecture.png" alt="Three-Stage Regime-Flip Runtime Architecture" style="background:#ffffff;" />
+  <div class="caption"><strong>Figure 2. Three-Stage Runtime Architecture.</strong> Progressive Golay-24 (1.50 bpw) eliminates SSD streaming; Prompt-Sieved <code>Sieve-Gravity</code> lifts live VRAM hits from 19.1% to 90.5%; crossing ~85% hides the remaining &lt;10% Ryzen AVX2 cold specialists behind <i>B=4</i> GPU verification.</div>
+</div>
+
+<h2>4. Live Flagship Evaluation: Qwen3.5-397B-A17B (397B, 512 Experts, Zero SSD)</h2>
+<p>
+  We evaluate <code>Qwen3.5-397B-A17B</code> (45 Gated DeltaNet + 15 Partial-RoPE GQA layers, exact GDN checkpoint/replay rollback on speculative rejection) on RTX 3080 Ti (200W) + RTX 3060 (120W) + 64 GiB DDR4 with 60-layer dense+router CUDA Graphs (<i>B=1..4</i>) and 0.00 GiB SSD streaming.
+</p>
+
+<div class="fig-box">
+  <img src="figures/fig2_qwen35_397b_silicon.png" alt="Qwen3.5-397B and GLM-5.3 320B Breakthrough Chart" style="background:#ffffff;" />
+  <div class="caption"><strong>Figure 3. Live Silicon Proof (397B &amp; 320B).</strong> (Left) Matched 4-prompt <code>Qwen3.5-397B</code> throughput and live VRAM hit rate (from 20.3% physical VRAM capacity). (Right) Official OpenAI HumanEval + GSM8K speed vs accuracy Pareto curves for <code>Qwen3.5-397B</code> and <code>GLM-5.3 320B</code>, alongside our Single-12GB-GPU 320B proof.</div>
+</div>
+
+<h3>4.1 Matched 4-Prompt Phase Diagram (C01 Dijkstra, C04 MergeIntervals, R01 Rust Scraper, L01 300-tok Essay)</h3>
+<table>
+  <thead>
+    <tr>
+      <th>Configuration (397B, 1.50 bpw, Zero SSD, 0% Drop)</th>
+      <th class="num">C01 Py</th>
+      <th class="num">C04 Py</th>
+      <th class="num">R01 Rust</th>
+      <th class="num">L01 Essay</th>
+      <th class="num">Mean tok/s</th>
+      <th class="num">vs Static</th>
+      <th class="num">VRAM %</th>
+      <th class="num">MTP Acc</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>0. Static DDR4 Offload (<code>B=1</code>)</td><td class="num">6.33</td><td class="num">7.56</td><td class="num">8.20</td><td class="num">8.66</td><td class="num">7.69</td><td class="num">1.00&times;</td><td class="num">19.1%</td><td class="num">-</td></tr>
+    <tr><td>1. Prompt Sieve Only (<code>B=1, grav=0.0</code>)</td><td class="num">13.35</td><td class="num">12.72</td><td class="num">13.64</td><td class="num">15.37</td><td class="num">13.77</td><td class="num">1.79&times;</td><td class="num">49.5%</td><td class="num">-</td></tr>
+    <tr><td>2. Regime I (<code>Sieve + MTP K=3, grav=0.0</code>)</td><td class="num">16.45</td><td class="num">17.31</td><td class="num">17.24</td><td class="num">16.80</td><td class="num">16.95</td><td class="num">2.20&times;</td><td class="num">44.2%</td><td class="num">80.5%</td></tr>
+    <tr><td>3. Sieve-Gravity Only (<code>B=1, grav=1.0</code>)</td><td class="num">23.42</td><td class="num">23.61</td><td class="num">22.04</td><td class="num">23.34</td><td class="num">23.10</td><td class="num">3.00&times;</td><td class="num">88.3%</td><td class="num">-</td></tr>
+    <tr><td>4. Sieve-Gravity Only (<code>B=1, grav=1.5</code>)</td><td class="num">24.97</td><td class="num">25.61</td><td class="num">24.02</td><td class="num">24.97</td><td class="num">24.89</td><td class="num">3.24&times;</td><td class="num">95.2%</td><td class="num">-</td></tr>
+    <tr class="hl"><td>5. Regime II Golden Knee (<code>grav=1.0 + MTP K=3</code>)</td><td class="num">44.15</td><td class="num">45.55</td><td class="num">37.22</td><td class="num">33.26</td><td class="num">40.05</td><td class="num">5.21&times;</td><td class="num">85.5%</td><td class="num">78.5%</td></tr>
+    <tr class="hl"><td>6. Regime II Turbo (<code>grav=1.5 + MTP K=3</code>)</td><td class="num">45.99</td><td class="num">53.20</td><td class="num">42.89</td><td class="num">38.55</td><td class="num">45.16</td><td class="num">5.87&times;</td><td class="num">93.8%</td><td class="num">77.2%</td></tr>
+    <tr><td>7. Upper Limit (<code>grav=2.0 + MTP K=3</code>, C04 fail)</td><td class="num">52.20</td><td class="num">51.52*</td><td class="num">43.87</td><td class="num">36.12</td><td class="num">45.93</td><td class="num">5.97&times;</td><td class="num">97.3%</td><td class="num">74.8%</td></tr>
+    <tr><td>8. Top-2 Protected (<code>grav=2.0, prot=2 + K=3</code>, C04 PASS)</td><td class="num">49.19</td><td class="num">49.23</td><td class="num">41.81</td><td class="num">36.73</td><td class="num">44.24</td><td class="num">5.75&times;</td><td class="num">88.8%</td><td class="num">80.1%</td></tr>
+  </tbody>
+</table>
+<p>
+  Every Rust scraper (<code>R01</code>) and 300-token essay (<code>L01</code>) across all 18 runs was completely loop-free (max 8-gram repeat = 1). Row 8 provides direct mechanistic proof of specialist alignment: raising gravity to <code>2.0</code> degraded MTP acceptance from <code>80.5%</code> to <code>74.8%</code> and broke <code>C04</code>, whereas protecting just the top-2 exact specialists (<code>prot=2</code>) snapped acceptance back to <code>80.1%</code> and recovered <code>C04</code> <code>PASS</code>.
+</p>
+
+<h3>4.2 Official OpenAI Public Benchmarks (HumanEval + GSM8K + Paired McNemar Analysis)</h3>
+<!-- PAPER_FINAL_HE164_GSM100_START -->
+<p>
+  Across <strong>528 paired benchmark evaluations (103,509 decoded tokens)</strong> plus a 3-turn mid-session topic-switch test, 1.50 bpw <code>P-G24</code> with exact routing (Mode A) hits <strong>85.37% HumanEval-164</strong> (95% Wilson CI <code>[79.15%, 89.96%]</code>) and <strong>96.00% GSM8K-100</strong> (<code>[90.16%, 98.43%]</code>; <strong>89.39%</strong> combined). Enabling <code>Sieve-Gravity (1.00)</code> + Native MTP (<code>K=3</code>) provides an explicit, tunable speed-vs-accuracy Pareto dial: <strong>41.30 tok/s</strong> decode (<strong>4.71&times;</strong> matched full-suite, <strong>3.34&times;</strong> vs warm exact <code>B=1</code>, <strong>2.28&times;</strong> end-to-end wall-clock including all 267 PCIe sieve carves), preserving <strong>93.56%</strong> pass/fail agreement (<strong>84.47%</strong> combined, <code>-4.92 pp</code>, exact two-sided McNemar <code>p = 0.0024</code>) with 0% expert dropping.
+</p>
+<table>
+  <thead>
+    <tr>
+      <th>Mode (Qwen3.5-397B, 1.50 bpw, Zero SSD, 0% Drop)</th>
+      <th class="num">HumanEval-164</th>
+      <th class="num">GSM8K-100</th>
+      <th class="num">Combined (264)</th>
+      <th class="num">Decode tok/s</th>
+      <th class="num">Matched</th>
+      <th class="num">VRAM %</th>
+      <th class="num">MTP Acc</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>A. Exact Control (<code>Sieve B=1, grav=0.00</code>)</td><td class="num">140/164 (85.37%)</td><td class="num">96/100 (96.00%)</td><td class="num">236/264 (89.39%)</td><td class="num">8.76</td><td class="num">1.00&times;</td><td class="num">42.1-45.5%</td><td class="num">-</td></tr>
+    <tr class="hl"><td>B. Golden Knee (<code>grav=1.00, MTP K=3</code>)</td><td class="num">132/164 (80.49%)</td><td class="num">91/100 (91.00%)</td><td class="num">223/264 (84.47%)</td><td class="num">41.30</td><td class="num">4.71&times;</td><td class="num">86.8-89.8%</td><td class="num">90.8%</td></tr>
+  </tbody>
+</table>
+<p>
+  <strong>Exact Paired McNemar Tables:</strong> HE-164: both pass <code>130</code>, A-only <code>10</code>, B-only <code>2</code>, both fail <code>22</code> (<code>p=0.0386</code>, 92.68% agreement). GSM8K-100: both pass <code>91</code>, A-only <code>5</code>, B-only <code>0</code>, both fail <code>4</code> (<code>p=0.0625</code>, 95.00% agreement). Combined 264: both pass <code>221</code>, A-only <code>15</code>, B-only <code>2</code>, both fail <code>26</code> (<code>p=0.0024</code>, 93.56% agreement).
+  <strong>3-Turn Mid-Session Topic Switch (Python &rarr; History &rarr; Rust):</strong> Mode B carves in <code>4.43s / 3.56s / 3.60s</code> and decodes at <code>37.86 / 26.89 / 34.56 tok/s</code> (<code>84.8 / 82.0 / 82.9%</code> VRAM, <code>83.3 / 52.8 / 76.5%</code> MTP accept) vs warm Mode A <code>11.43 / 12.67 / 12.96 tok/s</code> (<code>2.68&times;</code> matched 3-turn speedup).
+</p>
+<!-- PAPER_FINAL_HE164_GSM100_END -->
+
+<h2>5. Cross-Architecture Proof: GLM-5.3-Flash 320B &amp; OLMoE-1B-7B</h2>
+<h3>5.1 GLM-5.3-Flash 320B (Sigmoid Router, 288 Experts, Dual-GPU &amp; Single-12GB-GPU)</h3>
+<table>
+  <thead>
+    <tr>
+      <th>320B Configuration (1.50 bpw P-G24, Zero SSD, 0% Drop)</th>
+      <th class="num">VRAM Cap</th>
+      <th class="num">Live VRAM %</th>
+      <th class="num">Code tok/s</th>
+      <th class="num">Long 300t tok/s</th>
+      <th>Verified Public / Unit Accuracy</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>Dual-GPU Static DDR4 Offload (<code>B=1</code>)</td><td class="num">26.2%</td><td class="num">26.2%</td><td class="num">6.26</td><td class="num">6.25</td><td>Baseline (1.00&times;)</td></tr>
+    <tr><td>Dual-GPU Prompt Sieve Only (<code>B=1, grav=0.00</code>)</td><td class="num">26.2%</td><td class="num">52.6-57.7%</td><td class="num">12.42</td><td class="num">14.01</td><td>HE-50 43/50 (86%), GSM-50 46/50 (92%) @ 13.36 t/s</td></tr>
+    <tr><td>Dual-GPU Regime I Collapse (<code>Sieve + MTP K=3, grav=0.0</code>)</td><td class="num">26.2%</td><td class="num">45.6%</td><td class="num">13.37</td><td class="num"><strong>10.41 (0.74&times;)</strong></td><td>Speculative Union Explosion slows prose below B=1</td></tr>
+    <tr class="hl"><td>Dual-GPU Regime II Flip (<code>grav=0.15 + MTP K=3</code>)</td><td class="num">26.2%</td><td class="num">88.3-88.5%</td><td class="num"><strong>37.38 (5.97&times;)</strong></td><td class="num"><strong>26.93 (4.31&times;)</strong></td><td>HE-50 40/50 (80%), GSM-50 48/50 (96%) @ <strong>35.49 t/s</strong></td></tr>
+    <tr><td>Single-12GB-GPU Static (1x RTX 3080 Ti + 64G RAM)</td><td class="num">9.5%</td><td class="num">9.6%</td><td class="num">7.66</td><td class="num">7.72</td><td>3/3 Python exec PASS, 2/2 clean essays</td></tr>
+    <tr class="hl"><td>Single-12GB-GPU Sieve-Gravity (<code>grav=0.12, B=1</code>)</td><td class="num">9.5%</td><td class="num"><strong>70.3% (7.3&times;)</strong></td><td class="num"><strong>19.82 (2.59&times;)</strong></td><td class="num"><strong>18.62 (2.41&times;)</strong></td><td>3/3 Python exec PASS, 2/2 clean essays</td></tr>
+    <tr class="hl"><td>Single-12GB-GPU Regime II Code (<code>grav=0.15 + K=3</code>)</td><td class="num">8.2%</td><td class="num">63.2%</td><td class="num"><strong>24.65 (peak 27.7)</strong></td><td class="num">16.47</td><td>Directly pins phase boundary (~60% Code, ~75% Prose)</td></tr>
+  </tbody>
+</table>
+
+<h3>5.2 OLMoE-1B-7B (Softmax Router, 64 Experts, ZERO Shared Expert, 25% VRAM)</h3>
+<p>
+  On <code>OLMoE-1B-7B-0125-Instruct</code> (bit-exact <code>delta=0.0</code> hook identity verified to 4 decimal places), Prompt-Sieved <code>Sieve-Gravity(0.60)</code> achieves <strong><code>14.39</code> WT2 PPL</strong> at <code>70.4%</code> VRAM hits, beating Static-Cache Gravity without Prompt Sieve (<code>15.53</code> WT2 PPL at <code>71.5%</code> VRAM) by <strong><code>-1.14</code> PPL</strong> while preserving <code>100%</code> of Math and Factual scores. At <code>80.2%</code> VRAM residency, <code>0%</code>-drop <code>Sieve-Gravity(1.00)</code> reaches <code>15.70</code> WT2 PPL, beating <code>RDTE</code> expert dropping (<code>22.93</code> WT2 PPL) by <strong><code>-7.23</code> PPL</strong>.
+</p>
+
+<div class="fig-box">
+  <img src="figures/fig3_regime_boundary_cross_arch.png" alt="Cross-Architecture Proof on GLM-5.3 320B and OLMoE-1B-7B" style="background:#ffffff;" />
+  <div class="caption"><strong>Figure 4. Cross-Architecture Proof.</strong> (Left) <code>GLM-5.3-Flash 320B</code> Dual-GPU and Single-12GB-GPU throughput showing Regime I collapse (0.74&times;) flipping to Regime II (5.97&times;). (Right) <code>OLMoE-1B-7B</code> (zero shared expert) WikiText-2 perplexity superiority over Static-Cache Gravity (-1.14 PPL) and RDTE expert dropping (-7.23 PPL).</div>
+</div>
+
+<h2>6. Negative Laws, Limitations &amp; Reproducibility</h2>
+<div class="callout">
+  <strong>Three Sharp Negative Laws:</strong> (1) <em>Cold Specialist Precision Cliff:</em> lowering surviving cold specialists below 3P (1.50 bpw) jumps 320B WT2 PPL by <code>+4.74</code>; always keep cold breakthroughs at full 3P. (2) <em>Batch-Consensus Gravity vs Speculative MTP:</em> enabling cross-token batch gravity inside speculative verification mutates token routing away from the MTP draft head and slashes acceptance; reserve batch gravity strictly for non-speculative multi-request serving. (3) <em>Fused-3P INT8 dp4a vs LUTs / TensorCores:</em> on 264-byte uncoalesced rows, register-fused <code>dp4a</code> beats Four-Russians SMEM LUTs and INT8 <code>mma.sync</code> by <code>1.75x to 2.70x</code>.
+</div>
+<ul>
+  <li><strong>Honest Limitations:</strong> (1) Multi-step arithmetic (GSM8K) degrades faster than code when gravity is pushed past the Golden Knee (<code>grav=1.25</code> drops GSM8K from <code>88%</code> to <code>76%</code> on Qwen3.5); (2) Domain switches pay ~4 to 8s of PCIe VRAM carving on Turn 1 (amortized over multi-turn chat); (3) Fitting 397B completely Zero-SSD requires ~59.7 GiB of host RAM on a 64 GiB machine; (4) Our current Qwen3.5 GQA kernel is short-context tuned and not yet benchmarked at 64K to 128K context.</li>
+  <li><strong>2-Minute Single-GPU Reproducibility:</strong> Anyone with a single 8 to 12 GB GPU can verify Prompt-Sieved <code>Sieve-Gravity</code> and <i>U<sub>cold</sub>(4)</i> collapse without compiling C++ via <code>python yogo.py repro-olmoe</code>, or run full 397B/320B inference via <code>yogo build &amp;&amp; yogo run ./model --profile balanced</code>.</li>
+</ul>
+
+<h2>References</h2>
+<ol class="refs">
+  <li>Leviathan, Y., Kalman, M., Matias, Y. (2023). Fast Inference from Transformers via Speculative Decoding. <em>ICML 2023</em>.</li>
+  <li>Tseng, A., Chee, J., Sun, Q., Kuleshov, V., De Sa, C. (2024). QuIP#: Even Better LLM Quantization with Hadamard Incoherence and Lattice Codebooks. <em>ICML 2024</em>.</li>
+  <li>Muennighoff, N. et al. (2024). OLMoE: Open Mixture-of-Experts Language Models. <em>arXiv:2409.02060</em>.</li>
+  <li>Qwen Team (2026). Qwen3.5 Technical Report (Gated DeltaNet + Sparse MoE + Native Multi-Token Prediction).</li>
+  <li>Yogo Labs (2026). Predictive Prompt Sieving and Heterogeneous E8 Lattice Tiers for Zero-NVMe 320B MoE Inference. <em>Yogo Labs Technical Report YL-2026-03</em>.</li>
+</ol>
+</body>
+</html>

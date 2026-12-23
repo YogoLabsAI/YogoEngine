@@ -14,6 +14,7 @@
 #include "kernels_batch.cuh"
 #include "moe_transformer.cuh"
 #include "glm5_next.cuh"
+#include "qwen35_next.cuh"
 
 #include <chrono>
 #include <cstdio>
@@ -1220,9 +1221,21 @@ int main(int argc, char** argv) {
     float glm_temp = 0.0f;
     float glm_rdte_nvme = 0.0f;
     float glm_rdte_ram = 0.0f;
+    bool  glm_rdte_renorm = false;
     float glm_cgte_tau = 0.0f;
     int glm_tsd_k = 0;
     int glm_mtp_k = 0;
+    float glm_mtp_conf = 0.0f;
+    float glm_mtp_rdte = 0.0f;
+    float glm_sieve_gravity = 0.0f;
+    bool  glm_sieve_prop = false;
+    int   glm_sieve_protect = -1;
+    float glm_batch_gravity = 0.0f;
+    float glm_auto_gravity = 0.0f;
+    bool glm_gravity_sweep = false;
+    bool glm_no_think = false;
+    std::string glm_prompt_file;
+    std::string q35_mtp_dense, q35_mtp_pg24;
     bool glm_tsd_gpu0_draft = false;
     bool glm_sieve = false;
     int  glm_sieve_max_nvme = -1;
@@ -1257,15 +1270,35 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) glm_temp = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--rdte-nvme") == 0 && i + 1 < argc) glm_rdte_nvme = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--rdte-ram") == 0 && i + 1 < argc) glm_rdte_ram = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--rdte-renorm") == 0) glm_rdte_renorm = true;
         else if (strcmp(argv[i], "--cgte-tau") == 0 && i + 1 < argc) glm_cgte_tau = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--tsd") == 0 && i + 1 < argc) glm_tsd_k = atoi(argv[++i]);
         else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) glm_mtp_k = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--mtp-conf") == 0 && i + 1 < argc) glm_mtp_conf = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--mtp-rdte") == 0 && i + 1 < argc) glm_mtp_rdte = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--sieve-gravity") == 0 && i + 1 < argc) glm_sieve_gravity = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--sieve-prop") == 0) glm_sieve_prop = true;
+        else if (strcmp(argv[i], "--sieve-protect") == 0 && i + 1 < argc) glm_sieve_protect = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--batch-gravity") == 0 && i + 1 < argc) glm_batch_gravity = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--auto-gravity") == 0 && i + 1 < argc) { glm_auto_gravity = (float)atof(argv[++i]); glm_sieve = true; }
+        else if (strcmp(argv[i], "--gravity-sweep") == 0 && i + 2 < argc) { glm_gravity_sweep = true; glm_ppl_code = argv[++i]; glm_ppl_wt2 = argv[++i]; }
+        else if (strcmp(argv[i], "--no-think") == 0) glm_no_think = true;
+        else if (strcmp(argv[i], "--prompt-file") == 0 && i + 1 < argc) glm_prompt_file = argv[++i];
         else if (strcmp(argv[i], "--cold-e12") == 0 && i + 1 < argc) gopt.cold_e12_path = argv[++i];
         else if (strcmp(argv[i], "--mtp-e12") == 0 && i + 1 < argc) gopt.mtp_e12_path = argv[++i];
+        else if (strcmp(argv[i], "--mtp-dense") == 0 && i + 1 < argc) q35_mtp_dense = argv[++i];
+        else if (strcmp(argv[i], "--mtp-pg24") == 0 && i + 1 < argc) q35_mtp_pg24 = argv[++i];
         else if (strcmp(argv[i], "--tsd-gpu0-draft") == 0) glm_tsd_gpu0_draft = true;
         else if (strcmp(argv[i], "--sieve") == 0) glm_sieve = true;
         else if (strcmp(argv[i], "--sieve-max-nvme") == 0 && i + 1 < argc) glm_sieve_max_nvme = atoi(argv[++i]);
         else if (strcmp(argv[i], "--vram-e12") == 0) gopt.vram_e12 = true;
+        else if (strcmp(argv[i], "--vram-all-e12") == 0) { gopt.vram_e12 = true; gopt.vram_all_e12 = true; }
+        else if (strcmp(argv[i], "--g24") == 0 && i + 1 < argc) { gopt.cold_e12_path = argv[++i]; gopt.vram_e12 = true; gopt.vram_all_e12 = true; gopt.use_g24 = true; }
+        else if (strcmp(argv[i], "--pg24") == 0 && i + 1 < argc) { gopt.cold_e12_path = argv[++i]; gopt.vram_e12 = true; gopt.vram_all_e12 = true; gopt.use_pg24 = true; }
+        else if (strcmp(argv[i], "--pg24-tau2") == 0 && i + 1 < argc) gopt.pg24_tau2 = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--pg24-tau1") == 0 && i + 1 < argc) gopt.pg24_tau1 = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--async-sieve") == 0 && i + 1 < argc) gopt.async_sieve_cap = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--dense-q4") == 0) gopt.dense_q4 = true;
         else if (strcmp(argv[i], "--ppl-sweep") == 0 && i + 2 < argc) { glm_ppl_code = argv[++i]; glm_ppl_wt2 = argv[++i]; }
         else if (strcmp(argv[i], "--ppl-chunks") == 0 && i + 1 < argc) glm_ppl_chunks = atoi(argv[++i]);
         else if (strcmp(argv[i], "--ppl-ctx") == 0 && i + 1 < argc) glm_ppl_ctx = atoi(argv[++i]);
@@ -1284,19 +1317,42 @@ int main(int argc, char** argv) {
             gopt.tsd_k = glm_tsd_k;
             gopt.mtp_k = glm_mtp_k;
             gopt.cgte_tau = glm_cgte_tau;
-            yogo::Glm5NextEngine glm;
+            auto glm_ptr = std::make_unique<yogo::Glm5NextEngine>();
+            yogo::Glm5NextEngine& glm = *glm_ptr;
             if (!glm.load(gguf, e8, gopt)) return 1;
             glm.rdte_nvme_tau = glm_rdte_nvme;
             glm.rdte_ram_tau = glm_rdte_ram;
+            glm.rdte_renorm = glm_rdte_renorm;
+            glm.pg24_tau2 = gopt.pg24_tau2;
+            glm.pg24_tau1 = gopt.pg24_tau1;
             glm.tsd_gpu0_draft = glm_tsd_gpu0_draft;
             glm.enable_sieve = glm_sieve;
+            glm.sieve_gravity = glm_sieve_gravity;
+            glm.sieve_prop = glm_sieve_prop;
+            glm.sieve_protect = (glm_sieve_protect >= 0) ? glm_sieve_protect : ((glm_auto_gravity > 0.0f) ? 2 : 0);
+            glm.batch_gravity = glm_batch_gravity;
+            if (glm_auto_gravity > 0.0f) {
+                glm.auto_gravity = true;
+                glm.auto_grav_max = glm_auto_gravity;
+                glm.sieve_gravity = 0.0f;
+            }
+            glm.mtp_rdte_tau  = glm_mtp_rdte;
 
             auto run_one = [&](const std::string& ptxt, int max_new) {
                 glm.reset_state();
                 glm.reset_sieve();
                 glm.sieve_recording = glm.enable_sieve;
                 glm.stats = {};
-                auto pids = glm_raw ? glm.tok.encode(ptxt) : glm.encode_glm5_prompt(ptxt);
+                std::vector<int> pids;
+                if (glm_raw) {
+                    pids = glm.tok.encode(ptxt);
+                } else if (glm_no_think) {
+                    bool st_thk = false;
+                    std::vector<yogo::ChatMessage> msgs = {{"user", ptxt}};
+                    pids = glm.encode_glm5_messages(msgs, "none", st_thk);
+                } else {
+                    pids = glm.encode_glm5_prompt(ptxt);
+                }
                 printf("\n[GLM5] Prompt (%zu tok): %s\n", pids.size(), ptxt.c_str());
                 auto t_pf0 = std::chrono::steady_clock::now();
                 int next_tok = 0;
@@ -1308,7 +1364,15 @@ int main(int argc, char** argv) {
                     }
                 }
                 glm.sieve_recording = false;
-                if (glm.enable_sieve) glm.apply_prompt_sieve(glm_sieve_max_nvme);
+                bool auto_need_self = false;
+                if (glm.enable_sieve) {
+                    if (glm.auto_gravity) {
+                        glm.reset_session_sieve();
+                        auto_need_self = glm.apply_auto_sieve((int)pids.size(), false, glm_sieve_max_nvme);
+                    } else {
+                        glm.apply_prompt_sieve(glm_sieve_max_nvme);
+                    }
+                }
                 double ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
                 glm.print_stats("Prefill");
                 printf("  TTFT: %.1f ms\n\n[Output] ", ttft_ms);
@@ -1326,6 +1390,10 @@ int main(int argc, char** argv) {
                     int emitted = 0, rounds = 0, accepted_drafts = 0, total_drafts = 0;
                     int cur_tok = next_tok;
                     bool tsd_dbg = (std::getenv("GLM5_TSD_DBG") != nullptr);
+                    int self_sieve_left = auto_need_self ? 24 : 0;
+                    if (self_sieve_left > 0) glm.session_rec_active = true;
+                    std::vector<int> cli_rec;
+                    cli_rec.reserve(96);
                     while (emitted < max_new && pos < gopt.max_ctx - K - 1) {
                         if (cur_tok == glm.model.cfg.eos_id || cur_tok == 154820 || cur_tok == 154827) break;
                         auto td0 = std::chrono::steady_clock::now();
@@ -1335,17 +1403,20 @@ int main(int argc, char** argv) {
                         float* h_in = glm.d_mtp_h0;
                         float* h_out = glm.d_mtp_h1;
                         int dt = cur_tok;
+                        int K_eff = 0;
                         for (int k = 0; k < K; ++k) {
                             dt = glm.mtp_draft_step(dt, h_in, h_out, (pos - 1) + k);
                             vtoks[k + 1] = dt;
                             std::swap(h_in, h_out);
+                            K_eff = k + 1;
+                            if (glm_mtp_conf > 0.0f && glm.last_mtp_p1 < glm_mtp_conf) break;
                         }
                         auto td1 = std::chrono::steady_clock::now();
                         draft_ms_tot += std::chrono::duration<double, std::milli>(td1 - td0).count();
 
                         glm.stats = {};
                         int out_v[yogo::Glm5NextEngine::TSD_MAX_K + 1];
-                        glm.verify_batch_exact(vtoks, K + 1, pos, out_v);
+                        glm.verify_batch_exact(vtoks, K_eff + 1, pos, out_v);
                         auto tv1 = std::chrono::steady_clock::now();
                         verify_ms_tot += std::chrono::duration<double, std::milli>(tv1 - td1).count();
                         verify_nvme_b += glm.stats.nvme_bytes;
@@ -1356,9 +1427,9 @@ int main(int argc, char** argv) {
                         verify_dyn_cnt += glm.stats.hits_dyn;
 
                         int a = 0;
-                        while (a < K && out_v[a] == vtoks[a + 1]) a++;
+                        while (a < K_eff && out_v[a] == vtoks[a + 1]) a++;
                         auto tr0 = std::chrono::steady_clock::now();
-                        if (a < K) glm.replay_kda_to(a, K + 1);
+                        if (a < K_eff) glm.replay_kda_to(a, K_eff + 1);
                         for (int j = 1; j <= a; ++j) {
                             glm.mtp_update_kv(vtoks[j], glm.d_tsd_norm + (size_t)(j - 1) * glm.D, pos + j - 1);
                         }
@@ -1366,22 +1437,40 @@ int main(int argc, char** argv) {
                         replay_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
 
                         if (tsd_dbg) {
-                            fprintf(stderr, "\n[MTP_DBG r=%d pos=%d a=%d/%d]\n  vtoks:", rounds, pos, a, K);
-                            for (int j = 0; j <= K; ++j) fprintf(stderr, " %d(%s)", vtoks[j], glm.tok.decode_token(vtoks[j]).c_str());
+                            fprintf(stderr, "\n[MTP_DBG r=%d pos=%d a=%d/%d]\n  vtoks:", rounds, pos, a, K_eff);
+                            for (int j = 0; j <= K_eff; ++j) fprintf(stderr, " %d(%s)", vtoks[j], glm.tok.decode_token(vtoks[j]).c_str());
                             fprintf(stderr, "\n  out_v:");
-                            for (int j = 0; j <= K; ++j) fprintf(stderr, " %d(%s)", out_v[j], glm.tok.decode_token(out_v[j]).c_str());
+                            for (int j = 0; j <= K_eff; ++j) fprintf(stderr, " %d(%s)", out_v[j], glm.tok.decode_token(out_v[j]).c_str());
                             fprintf(stderr, "\n");
                         }
                         rounds++;
-                        total_drafts += K;
+                        total_drafts += K_eff;
                         accepted_drafts += a;
 
+                        bool hit_eos = false;
+                        int emit_now = 0;
                         for (int j = 0; j <= a && emitted < max_new; ++j) {
                             int t_emit = vtoks[j];
-                            if (t_emit == glm.model.cfg.eos_id || t_emit == 154820 || t_emit == 154827) { emitted = max_new; break; }
-                            printf("%s", glm.tok.decode_token(t_emit).c_str());
+                            if (t_emit == glm.model.cfg.eos_id || t_emit == 154820 || t_emit == 154827) { hit_eos = true; break; }
+                            if (t_emit == 154841) printf("<think>");
+                            else if (t_emit == 154842) printf("</think>\n");
+                            else printf("%s", glm.tok.decode_token(t_emit).c_str());
                             fflush(stdout);
-                            emitted++;
+                            emitted++; emit_now++;
+                            cli_rec.push_back(t_emit);
+                            if (cli_rec.size() > 96) cli_rec.erase(cli_rec.begin());
+                        }
+                        if (hit_eos) break;
+                        if (glm.auto_gravity) {
+                            if (self_sieve_left > 0) {
+                                self_sieve_left -= emit_now;
+                                if (self_sieve_left <= 0) {
+                                    glm.session_rec_active = false;
+                                    glm.apply_auto_sieve(24, true, glm_sieve_max_nvme);
+                                }
+                            } else if (yogo::Glm5NextEngine::detect_6gram_repeat(cli_rec)) {
+                                glm.set_live_gravity(glm.active_gravity * 0.4f);
+                            }
                         }
                         pos += (a + 1);
                         cur_tok = out_v[a];
@@ -1464,13 +1553,17 @@ int main(int argc, char** argv) {
                         accepted_drafts += a;
 
                         // Emit cur_tok + accepted drafts (a+1 tokens verified exact!)
+                        bool hit_eos = false;
                         for (int j = 0; j <= a && emitted < max_new; ++j) {
                             int t_emit = vtoks[j];
-                            if (t_emit == glm.model.cfg.eos_id || t_emit == 154820 || t_emit == 154827) { emitted = max_new; break; }
-                            printf("%s", glm.tok.decode_token(t_emit).c_str());
+                            if (t_emit == glm.model.cfg.eos_id || t_emit == 154820 || t_emit == 154827) { hit_eos = true; break; }
+                            if (t_emit == 154841) printf("<think>");
+                            else if (t_emit == 154842) printf("</think>\n");
+                            else printf("%s", glm.tok.decode_token(t_emit).c_str());
                             fflush(stdout);
                             emitted++;
                         }
+                        if (hit_eos) break;
                         pos += (a + 1);
                         cur_tok = out_v[a];
                     }
@@ -1564,22 +1657,42 @@ int main(int argc, char** argv) {
                 printf("  Loaded tokens: CODE=%zu | WT2=%zu\n", code_ids.size(), wt2_ids.size());
                 fflush(stdout);
 
-                struct PplMode { const char* name; bool sieve; float rdte_ram; float wh, ws, wp; };
-                // Run uncontaminated static-prior No-Sieve controls FIRST before any Sieve swap alters VRAM!
-                std::vector<PplMode> modes = {
-                    {"NoSieve-Static (rdte=0.00)",  false, 0.00f, 0.55f, 0.25f, 0.20f},
-                    {"NoSieve-Static (rdte=0.08)",  false, 0.08f, 0.55f, 0.25f, 0.20f},
-                    {"NoSieve-Static (rdte=0.10)",  false, 0.10f, 0.55f, 0.25f, 0.20f},
-                    {"Sieve-ZeroDrop (rdte=0.00)",  true,  0.00f, 0.55f, 0.25f, 0.20f},
-                    {"Sieve-HardOnly (rdte=0.08)",  true,  0.08f, 0.80f, 0.00f, 0.20f},
-                    {"Sieve-Balanced (rdte=0.08)",  true,  0.08f, 0.55f, 0.25f, 0.20f},
-                    {"Sieve-Fast     (rdte=0.10)",  true,  0.10f, 0.55f, 0.25f, 0.20f},
-                };
+                struct PplMode { const char* name; bool sieve; float rdte_ram; float tau2, tau1; float grav; float wh, ws, wp; };
+                std::vector<PplMode> modes;
+                if (glm_gravity_sweep) {
+                    modes = {
+                        {"Sieve-2P-Cold+G(0.000)",      true, 0.00f, 1.00f, 0.00f, 0.000f, 0.55f, 0.25f, 0.20f},
+                        {"Sieve-2P-Cold+G(0.100)",      true, 0.00f, 1.00f, 0.00f, 0.100f, 0.55f, 0.25f, 0.20f},
+                        {"Sieve-2P-Cold+G(0.150)",      true, 0.00f, 1.00f, 0.00f, 0.150f, 0.55f, 0.25f, 0.20f},
+                        {"Sieve-2P-Cold+G(0.200)",      true, 0.00f, 1.00f, 0.00f, 0.200f, 0.55f, 0.25f, 0.20f},
+                    };
+                } else {
+                    // Run uncontaminated static-prior No-Sieve controls FIRST before any Sieve swap alters VRAM!
+                    modes = {
+                        {"NoSieve-Static (rdte=0.00)",  false, 0.00f, 0.00f, 0.00f, 0.0f, 0.55f, 0.25f, 0.20f},
+                        {"NoSieve-Static (rdte=0.08)",  false, 0.08f, 0.00f, 0.00f, 0.0f, 0.55f, 0.25f, 0.20f},
+                        {"Sieve-ZeroDrop (3P 1.50b)",   true,  0.00f, 0.00f, 0.00f, 0.0f, 0.55f, 0.25f, 0.20f},
+                        {"Sieve-Balanced (rdte=0.08)",  true,  0.08f, 0.00f, 0.00f, 0.0f, 0.55f, 0.25f, 0.20f},
+                        {"Sieve-Fast     (rdte=0.10)",  true,  0.10f, 0.00f, 0.00f, 0.0f, 0.55f, 0.25f, 0.20f},
+                    };
+                    if (gopt.use_pg24) {
+                        modes.push_back({"Sieve-Prog-HiQ (2P<.12/1P<.08)", true, 0.00f, 0.12f, 0.08f, 0.0f, 0.55f, 0.25f, 0.20f});
+                        modes.push_back({"Sieve-Prog-Bal (2P<.15/1P<.10)", true, 0.00f, 0.15f, 0.10f, 0.0f, 0.55f, 0.25f, 0.20f});
+                        modes.push_back({"Sieve-Prog-All1P (0% drop!)",    true, 0.00f, 1.00f, 1.00f, 0.0f, 0.55f, 0.25f, 0.20f});
+                        modes.push_back({"Sieve-Prog+RDTE(1P<.14 d<.08)",  true, 0.08f, 0.20f, 0.14f, 0.0f, 0.55f, 0.25f, 0.20f});
+                        modes.push_back({"Sieve-Prog+RDTE(1P<.16 d<.10)",  true, 0.10f, 0.22f, 0.16f, 0.0f, 0.55f, 0.25f, 0.20f});
+                        modes.push_back({"Sieve-Prog+RDTE(1P<.17 d<.12)",  true, 0.12f, 0.22f, 0.17f, 0.0f, 0.55f, 0.25f, 0.20f});
+                        modes.push_back({"Sieve-Prog+RDTE(1P<.17 d<.14)",  true, 0.14f, 0.22f, 0.17f, 0.0f, 0.55f, 0.25f, 0.20f});
+                    }
+                }
 
                 auto eval_domain = [&](const std::vector<int>& ids, const PplMode& pm,
                                        double& out_ppl_post, double& out_ppl_all, double& out_toks, double& out_vram, double& out_corg) {
                     glm.enable_sieve = pm.sieve;
                     glm.rdte_ram_tau = pm.rdte_ram;
+                    glm.pg24_tau2 = pm.tau2;
+                    glm.pg24_tau1 = pm.tau1;
+                    glm.sieve_gravity = pm.grav;
                     double nll_post = 0.0, nll_all = 0.0;
                     int cnt_post = 0, cnt_all = 0;
                     double post_ms = 0.0;
@@ -1633,7 +1746,11 @@ int main(int argc, char** argv) {
                 std::string live_effort;
                 bool sieve_carved = false;
                 std::string badge = "GLM-5.3-Flash 320B &middot; Zero-NVMe";
-                if (glm.enable_sieve) badge += " Prompt Sieve";
+                if (glm.enable_sieve && (glm.auto_gravity || glm.sieve_gravity > 0.0f) && glm_mtp_k > 0 && glm.mtp_loaded)
+                    badge = glm.auto_gravity ? "GLM-5.3-Flash 320B &middot; Auto-Gravity + Regime-Flip MTP"
+                                             : "GLM-5.3-Flash 320B &middot; Sieve-Gravity + Regime-Flip MTP";
+                else if (glm.enable_sieve)
+                    badge += " Prompt Sieve";
 
                 yogo::run_http_server(serve_port, [&](const yogo::ChatRequest& req, std::function<bool(const std::string&, bool)> on_tok, std::function<void(const yogo::ToolCall&)> on_tool) {
                     (void)on_tool;
@@ -1677,6 +1794,7 @@ int main(int argc, char** argv) {
                     } else {
                         prompt_ids = glm.encode_glm5_messages(req.messages, req.reasoning_effort, in_think);
                         glm.reset_state();
+                        glm.reset_session_sieve();
                         live_tokens.clear();
                         live_msgs.clear();
                         sieve_carved = false;
@@ -1685,7 +1803,10 @@ int main(int argc, char** argv) {
                         prompt_ids.resize(gopt.max_ctx - 32);
                     }
 
-                    bool do_sieve = (glm.enable_sieve && !sieve_carved);
+                    // Always sieve on Turn 1, and re-sieve on Turn 2+ whenever a new user message (>= 6 tok) arrives
+                    // so topic shifts (e.g. "hi" -> "write Python code") immediately re-carve VRAM unbiased!
+                    size_t new_pf_toks = prompt_ids.size() - start_pos;
+                    bool do_sieve = glm.enable_sieve && (!sieve_carved || new_pf_toks >= 6);
                     if (do_sieve) {
                         glm.reset_sieve();
                         glm.sieve_recording = true;
@@ -1698,21 +1819,32 @@ int main(int argc, char** argv) {
                     fflush(stdout);
 
                     auto tp0 = std::chrono::steady_clock::now();
+                    if (glm_mtp_k > 0 && glm.mtp_loaded && start_pos > 0 && start_pos < prompt_ids.size()) {
+                        glm.mtp_update_kv(prompt_ids[start_pos], glm.d_mtp_h0, (int)start_pos - 1);
+                    }
                     for (size_t i = start_pos; i < prompt_ids.size(); ++i) {
                         glm.forward_token(prompt_ids[i], (int)i, 0.0f, (i + 1 == prompt_ids.size()));
+                        if (glm_mtp_k > 0 && glm.mtp_loaded && i + 1 < prompt_ids.size()) {
+                            glm.mtp_update_kv(prompt_ids[i + 1], glm.d_h_last, (int)i);
+                        }
                     }
                     live_tokens = prompt_ids;
                     glm.sieve_recording = false;
+                    bool srv_need_self = false;
                     if (do_sieve) {
-                        glm.apply_prompt_sieve(glm_sieve_max_nvme);
+                        if (glm.auto_gravity) {
+                            srv_need_self = glm.apply_auto_sieve((int)new_pf_toks, false, glm_sieve_max_nvme);
+                        } else {
+                            glm.apply_prompt_sieve(glm_sieve_max_nvme);
+                        }
                         sieve_carved = true;
                     }
                     double pre_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
 
                     std::vector<int> recent;
-                    recent.reserve(64);
+                    recent.reserve(256);
                     float eff_temp = (glm_temp > 0.0f) ? glm_temp : req.temperature;
-                    int next_tok = glm.sample_top32(eff_temp, req.top_p, recent, rng, 1.05f);
+                    int next_tok = glm.sample_top32(eff_temp, req.top_p, recent, rng, 1.08f);
 
                     glm.stats = {};
                     int cur_pos = (int)prompt_ids.size();
@@ -1723,7 +1855,166 @@ int main(int argc, char** argv) {
                     int adapt_cooldown = 0;
                     uint64_t win_vram = 0, win_tot = 0;
                     int win_toks = 0;
+                    int mtp_rounds = 0, mtp_acc = 0, mtp_tot = 0;
                     auto td0 = std::chrono::steady_clock::now();
+
+                    if (glm_mtp_k > 0 && glm.mtp_loaded) {
+                        int K = std::min(glm_mtp_k, yogo::Glm5NextEngine::TSD_MAX_K);
+                        cudaSetDevice(glm.dev_fast);
+                        cudaMemcpyAsync(glm.d_mtp_h0, glm.d_h_last, (size_t)glm.D * 4, cudaMemcpyDeviceToDevice, glm.st_fast);
+                        int cur_tok = next_tok;
+                        bool stop_gen = false;
+                        std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+                        float srv_rep = 1.08f;
+                        int self_sieve_left = (glm.auto_gravity && srv_need_self) ? 24 : 0;
+                        bool loop_latched = false;
+                        int rep_boost_left = 0;
+                        if (self_sieve_left > 0) glm.session_rec_active = true;
+                        while (generated < limit && cur_pos < gopt.max_ctx - K - 1 && !stop_gen) {
+                            if (cur_tok == glm.model.cfg.eos_id || cur_tok == 154820 || cur_tok == 154827) break;
+                            glm.save_kda_ckpt();
+                            int vtoks[yogo::Glm5NextEngine::TSD_MAX_K + 1];
+                            int32_t q_ids[yogo::Glm5NextEngine::TSD_MAX_K][32];
+                            float   q_probs[yogo::Glm5NextEngine::TSD_MAX_K][32];
+                            vtoks[0] = cur_tok;
+                            std::vector<int> draft_rec = recent;
+                            draft_rec.push_back(cur_tok);
+                            if (draft_rec.size() > 256) draft_rec.erase(draft_rec.begin());
+                            float* h_in = glm.d_mtp_h0;
+                            float* h_out = glm.d_mtp_h1;
+                            int dt = cur_tok;
+                            int K_eff = 0;
+                            for (int k = 0; k < K; ++k) {
+                                glm.mtp_draft_step(dt, h_in, h_out, (cur_pos - 1) + k);
+                                yogo::Glm5NextEngine::build_top32_dist(
+                                    glm.last_mtp_top_val, glm.last_mtp_top_id,
+                                    eff_temp, req.top_p, draft_rec, srv_rep, q_ids[k], q_probs[k]);
+                                dt = yogo::Glm5NextEngine::sample_dist32(q_ids[k], q_probs[k], rng);
+                                vtoks[k + 1] = dt;
+                                draft_rec.push_back(dt);
+                                if (draft_rec.size() > 256) draft_rec.erase(draft_rec.begin());
+                                std::swap(h_in, h_out);
+                                K_eff = k + 1;
+                                if (glm_mtp_conf > 0.0f && glm.last_mtp_p1 < glm_mtp_conf) break;
+                            }
+                            int out_v[yogo::Glm5NextEngine::TSD_MAX_K + 1];
+                            glm.verify_batch_exact(vtoks, K_eff + 1, cur_pos, out_v);
+
+                            // Exact Leviathan et al. speculative rejection sampling with temp + top-p + 256-tok repeat penalty!
+                            std::vector<int> ver_rec = recent;
+                            ver_rec.push_back(vtoks[0]);
+                            if (ver_rec.size() > 256) ver_rec.erase(ver_rec.begin());
+                            int a = 0;
+                            int next_sampled = out_v[0];
+                            for (int b = 0; b < K_eff; ++b) {
+                                int32_t p_ids[32]; float p_probs[32];
+                                yogo::Glm5NextEngine::build_top32_dist(
+                                    glm.last_batch_top_val[b], glm.last_batch_top_id[b],
+                                    eff_temp, req.top_p, ver_rec, srv_rep, p_ids, p_probs);
+                                int cand = vtoks[b + 1];
+                                float pt = 0.0f, qd = 0.0f;
+                                for (int i = 0; i < 32; ++i) {
+                                    if (p_ids[i] == cand) pt = p_probs[i];
+                                    if (q_ids[b][i] == cand) qd = q_probs[b][i];
+                                }
+                                bool accept = (eff_temp <= 1e-4f)
+                                    ? (p_ids[0] == cand)
+                                    : (pt >= qd || u01(rng) * std::max(1e-9f, qd) <= pt);
+                                if (accept) {
+                                    a = b + 1;
+                                    ver_rec.push_back(cand);
+                                    if (ver_rec.size() > 256) ver_rec.erase(ver_rec.begin());
+                                } else {
+                                    if (eff_temp <= 1e-4f) {
+                                        next_sampled = p_ids[0];
+                                    } else {
+                                        float res_p[32], rsum = 0.0f;
+                                        for (int i = 0; i < 32; ++i) {
+                                            float qi = 0.0f;
+                                            for (int j = 0; j < 32; ++j) if (q_ids[b][j] == p_ids[i]) { qi = q_probs[b][j]; break; }
+                                            res_p[i] = std::max(0.0f, p_probs[i] - qi);
+                                            rsum += res_p[i];
+                                        }
+                                        if (rsum > 1e-9f) {
+                                            float invr = 1.0f / rsum;
+                                            for (int i = 0; i < 32; ++i) res_p[i] *= invr;
+                                            next_sampled = yogo::Glm5NextEngine::sample_dist32(p_ids, res_p, rng);
+                                        } else {
+                                            next_sampled = yogo::Glm5NextEngine::sample_dist32(p_ids, p_probs, rng);
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            if (a == K_eff) {
+                                int32_t p_ids[32]; float p_probs[32];
+                                yogo::Glm5NextEngine::build_top32_dist(
+                                    glm.last_batch_top_val[K_eff], glm.last_batch_top_id[K_eff],
+                                    eff_temp, req.top_p, ver_rec, srv_rep, p_ids, p_probs);
+                                next_sampled = yogo::Glm5NextEngine::sample_dist32(p_ids, p_probs, rng);
+                            }
+                            if (a < K_eff) glm.replay_kda_to(a, K_eff + 1);
+                            for (int j = 1; j <= a; ++j) {
+                                glm.mtp_update_kv(vtoks[j], glm.d_tsd_norm + (size_t)(j - 1) * glm.D, cur_pos + j - 1);
+                            }
+                            cudaMemcpyAsync(glm.d_mtp_h0, glm.d_tsd_norm + (size_t)a * glm.D, (size_t)glm.D * 4, cudaMemcpyDeviceToDevice, glm.st_fast);
+                            mtp_rounds++;
+                            mtp_tot += K_eff;
+                            mtp_acc += a;
+
+                            int emitted_this = 0;
+                            for (int j = 0; j <= a && generated < limit; ++j) {
+                                int t_emit = vtoks[j];
+                                if (t_emit == glm.model.cfg.eos_id || t_emit == 154820 || t_emit == 154827) {
+                                    stop_gen = true;
+                                    break;
+                                }
+                                if (t_emit == 154841) {
+                                    in_think = true;
+                                } else if (t_emit == 154842) {
+                                    in_think = false;
+                                } else {
+                                    std::string piece = glm.tok.decode_token(t_emit);
+                                    if (!piece.empty()) {
+                                        if (!in_think) assistant_visible += piece;
+                                        if (!on_tok(piece, in_think)) { stop_gen = true; break; }
+                                    }
+                                }
+                                live_tokens.push_back(t_emit);
+                                recent.push_back(t_emit);
+                                if (recent.size() > 256) recent.erase(recent.begin());
+                                generated++;
+                                emitted_this++;
+                            }
+                            cur_pos += emitted_this;
+                            cur_tok = next_sampled;
+                            if (glm.auto_gravity && !stop_gen) {
+                                // Instant latched loop breaker: if any 6-gram repeats inside last 256 tokens,
+                                // drop gravity to 0.0 for the rest of this reply and boost rep_penalty to 1.16!
+                                if (yogo::Glm5NextEngine::detect_6gram_repeat(recent)) {
+                                    if (!loop_latched) {
+                                        printf("\n[AUTO-GRAV] 6-gram repeat detected -> latching gravity=0.000 & rep_penalty=1.16\n");
+                                        fflush(stdout);
+                                    }
+                                    loop_latched = true;
+                                    self_sieve_left = 0;
+                                    glm.session_rec_active = false;
+                                    glm.set_live_gravity(0.0f);
+                                    srv_rep = 1.16f;
+                                    rep_boost_left = 64;
+                                } else if (rep_boost_left > 0) {
+                                    rep_boost_left -= emitted_this;
+                                    if (rep_boost_left <= 0) srv_rep = 1.08f;
+                                } else if (self_sieve_left > 0 && !loop_latched) {
+                                    self_sieve_left -= emitted_this;
+                                    if (self_sieve_left <= 0) {
+                                        glm.session_rec_active = false;
+                                        glm.apply_auto_sieve(24, true, glm_sieve_max_nvme);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
                     for (int g = 0; g < limit; ++g) {
                         if (next_tok == glm.model.cfg.eos_id || next_tok == 154820 || next_tok == 154827) {
                             break;
@@ -1777,15 +2068,23 @@ int main(int argc, char** argv) {
                         live_tokens.push_back(next_tok);
                         next_tok = glm.sample_top32(eff_temp, req.top_p, recent, rng, 1.05f);
                     }
+                    }
                     glm.sieve_recording = false;
                     live_msgs = req.messages;
                     live_msgs.push_back({"assistant", assistant_visible});
                     live_effort = req.reasoning_effort;
                     double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
                     size_t prefilled = prompt_ids.size() - start_pos;
-                    printf("[YogoServer-GLM5] Done: prefill %.1f tok/s (%zu tok in %.2fs) | decode %.2f tok/s (%d tok in %.2fs)\n",
-                           prefilled / std::max(0.001, pre_s), prefilled, pre_s,
-                           generated / std::max(0.001, dec_s), generated, dec_s);
+                    if (mtp_rounds > 0) {
+                        printf("[YogoServer-GLM5] Done: prefill %.1f tok/s (%zu tok in %.2fs) | decode %.2f tok/s (%d tok in %.2fs | MTP K=%d accept=%.1f%% avg=%.2f tok/rd)\n",
+                               prefilled / std::max(0.001, pre_s), prefilled, pre_s,
+                               generated / std::max(0.001, dec_s), generated, dec_s,
+                               glm_mtp_k, 100.0 * mtp_acc / std::max(1, mtp_tot), (double)generated / std::max(1, mtp_rounds));
+                    } else {
+                        printf("[YogoServer-GLM5] Done: prefill %.1f tok/s (%zu tok in %.2fs) | decode %.2f tok/s (%d tok in %.2fs)\n",
+                               prefilled / std::max(0.001, pre_s), prefilled, pre_s,
+                               generated / std::max(0.001, dec_s), generated, dec_s);
+                    }
                     glm.print_stats("Serve-Decode");
                     fflush(stdout);
                 }, api_key, bind_all, gopt.max_ctx, "glm-5.3-flash-yogo", badge, "GLM-5.3-Flash 320B");
@@ -1970,8 +2269,482 @@ int main(int argc, char** argv) {
                     hist.push_back({"assistant", reply});
                     printf("\n[%d tok | %.2f tok/s | TTFT %.2fs]\n", gen, gen / std::max(0.001, dec_s), ttft_s);
                 }
+            } else if (!glm_prompt_file.empty()) {
+                std::ifstream pf(glm_prompt_file);
+                if (!pf) { fprintf(stderr, "ERROR: cannot open --prompt-file %s\n", glm_prompt_file.c_str()); return 1; }
+                std::string line;
+                int pidx = 0;
+                while (std::getline(pf, line)) {
+                    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                    if (line.empty() || line[0] == '#') continue;
+                    size_t t1 = line.find('\t');
+                    size_t t2 = (t1 != std::string::npos) ? line.find('\t', t1 + 1) : std::string::npos;
+                    std::string id = (t1 != std::string::npos) ? line.substr(0, t1) : ("p" + std::to_string(pidx));
+                    int mnew = (t1 != std::string::npos && t2 != std::string::npos) ? atoi(line.substr(t1 + 1, t2 - t1 - 1).c_str()) : n_gen;
+                    std::string ptxt = (t2 != std::string::npos) ? line.substr(t2 + 1) : line;
+                    // Unescape literal \n
+                    std::string unesc;
+                    for (size_t k = 0; k < ptxt.size(); ++k) {
+                        if (ptxt[k] == '\\' && k + 1 < ptxt.size() && ptxt[k + 1] == 'n') { unesc.push_back('\n'); ++k; }
+                        else unesc.push_back(ptxt[k]);
+                    }
+                    printf("\n<<<PROMPT_START id=%s max_new=%d>>>\n", id.c_str(), mnew);
+                    fflush(stdout);
+                    run_one(unesc, mnew);
+                    printf("\n<<<PROMPT_END id=%s>>>\n", id.c_str());
+                    fflush(stdout);
+                    pidx++;
+                }
+            } else if (std::getenv("GLM5_DIAG_RUST") != nullptr) {
+                auto run_two_stage = [&](const char* tag, const std::string& ptxt, int warm_toks, bool prop, float grav, int prot) {
+                    printf("\n==================== DIAG: %s ====================\n", tag);
+                    fflush(stdout);
+                    glm.reset_state();
+                    glm.reset_sieve();
+                    glm.reset_session_sieve();
+                    glm.sieve_prop = prop;
+                    glm.sieve_protect = prot;
+                    glm.sieve_gravity = 0.0f; // ALWAYS start prefill unbiased
+                    glm.sieve_recording = glm.enable_sieve;
+                    glm.stats = {};
+                    bool st_thk = false;
+                    std::vector<yogo::ChatMessage> msgs = {{"user", ptxt}};
+                    auto pids = glm.encode_glm5_messages(msgs, "none", st_thk);
+                    int pos = 0, next_tok = 0;
+                    for (size_t i = 0; i < pids.size(); ++i, ++pos) {
+                        next_tok = glm.forward_token(pids[i], pos, 0.0f, (i + 1 == pids.size()));
+                        if (glm_mtp_k > 0 && glm.mtp_loaded && i + 1 < pids.size())
+                            glm.mtp_update_kv(pids[i + 1], glm.d_h_last, pos);
+                    }
+                    glm.sieve_recording = false;
+                    glm.sieve_gravity = (warm_toks > 0) ? 0.0f : grav;
+                    if (glm.enable_sieve) glm.apply_prompt_sieve(glm_sieve_max_nvme);
+
+                    int K = std::min(glm_mtp_k, yogo::Glm5NextEngine::TSD_MAX_K);
+                    cudaSetDevice(glm.dev_fast);
+                    cudaMemcpyAsync(glm.d_mtp_h0, glm.d_h_last, (size_t)glm.D * 4, cudaMemcpyDeviceToDevice, glm.st_fast);
+                    int cur_tok = next_tok, emitted = 0, rounds = 0, acc_d = 0, tot_d = 0;
+                    bool did_resieve = (warm_toks <= 0);
+                    if (!did_resieve) glm.session_rec_active = true;
+                    glm.stats = {};
+                    auto t_gen0 = std::chrono::steady_clock::now();
+                    auto t_post = t_gen0;
+                    int post_emitted = 0;
+                    uint64_t post_vram = 0, post_ram = 0;
+                    printf("[Output] ");
+                    while (emitted < n_gen && pos < gopt.max_ctx - K - 1) {
+                        if (cur_tok == glm.model.cfg.eos_id || cur_tok == 154820 || cur_tok == 154827) break;
+                        glm.save_kda_ckpt();
+                        int vtoks[yogo::Glm5NextEngine::TSD_MAX_K + 1];
+                        vtoks[0] = cur_tok;
+                        float* h_in = glm.d_mtp_h0;
+                        float* h_out = glm.d_mtp_h1;
+                        int dt = cur_tok, K_eff = 0;
+                        for (int k = 0; k < K; ++k) {
+                            dt = glm.mtp_draft_step(dt, h_in, h_out, (pos - 1) + k);
+                            vtoks[k + 1] = dt;
+                            std::swap(h_in, h_out);
+                            K_eff = k + 1;
+                            if (glm_mtp_conf > 0.0f && glm.last_mtp_p1 < glm_mtp_conf) break;
+                        }
+                        int out_v[yogo::Glm5NextEngine::TSD_MAX_K + 1];
+                        glm.verify_batch_exact(vtoks, K_eff + 1, pos, out_v);
+                        int a = 0;
+                        while (a < K_eff && out_v[a] == vtoks[a + 1]) a++;
+                        if (a < K_eff) glm.replay_kda_to(a, K_eff + 1);
+                        for (int j = 1; j <= a; ++j)
+                            glm.mtp_update_kv(vtoks[j], glm.d_tsd_norm + (size_t)(j - 1) * glm.D, pos + j - 1);
+                        cudaMemcpyAsync(glm.d_mtp_h0, glm.d_tsd_norm + (size_t)a * glm.D, (size_t)glm.D * 4, cudaMemcpyDeviceToDevice, glm.st_fast);
+                        rounds++; tot_d += K_eff; acc_d += a;
+                        bool hit_eos = false;
+                        int em_now = 0;
+                        for (int j = 0; j <= a && emitted < n_gen; ++j) {
+                            int t_emit = vtoks[j];
+                            if (t_emit == glm.model.cfg.eos_id || t_emit == 154820 || t_emit == 154827) { hit_eos = true; break; }
+                            printf("%s", glm.tok.decode_token(t_emit).c_str());
+                            emitted++; em_now++;
+                        }
+                        fflush(stdout);
+                        if (hit_eos) break;
+                        pos += (a + 1);
+                        cur_tok = out_v[a];
+                        if (did_resieve) {
+                            post_emitted += em_now;
+                        } else if (emitted >= warm_toks) {
+                            did_resieve = true;
+                            glm.session_rec_active = false;
+                            // Carve VRAM from the REAL generated code experts (85% session + 15% prompt)!
+                            for (int ml = 0; ml < glm.L_moe; ++ml) {
+                                double ss = 0.0, sp = 0.0;
+                                for (int e = 0; e < glm.E; ++e) {
+                                    ss += glm.session_hard[(size_t)ml * glm.E + e];
+                                    sp += glm.sieve_hard[(size_t)ml * glm.E + e];
+                                }
+                                for (int e = 0; e < glm.E; ++e) {
+                                    size_t idx = (size_t)ml * glm.E + e;
+                                    double sn = (ss > 1e-9) ? (glm.session_hard[idx] / ss) : 0.0;
+                                    double pn = (sp > 1e-9) ? (glm.sieve_hard[idx] / sp) : 0.0;
+                                    glm.sieve_hard[idx] = 0.85 * sn + 0.15 * pn;
+                                }
+                            }
+                            printf("\n--- [RE-SIEVE AT %d TOK -> GRAV %s%.2f] ---\n", emitted, prop ? "PROP " : "+", grav);
+                            glm.sieve_gravity = grav;
+                            glm.apply_prompt_sieve(glm_sieve_max_nvme, 0.75f, 0.10f, 0.15f);
+                            glm.stats = {};
+                            t_post = std::chrono::steady_clock::now();
+                            post_emitted = 0;
+                        }
+                    }
+                    double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - (warm_toks > 0 ? t_post : t_gen0)).count();
+                    int n_m = (warm_toks > 0) ? post_emitted : emitted;
+                    uint64_t hv = glm.stats.hits_vault + glm.stats.hits_dyn;
+                    uint64_t ht = hv + glm.stats.misses_ram + glm.stats.misses_nvme;
+                    printf("\n[DIAG %s] tot=%d tok | post=%d tok @ %.2f tok/s | VRAM=%.1f%% | acc=%.1f%%\n",
+                           tag, emitted, n_m, n_m / std::max(1e-6, dt_s),
+                           100.0 * hv / std::max<uint64_t>(1, ht),
+                           100.0 * acc_d / std::max(1, tot_d));
+                    fflush(stdout);
+                };
+                std::string p_rust = "i need a rust program for scraping a website that takes targets from a text file";
+                std::string p_py   = "i need a python program for scraping a website that takes targets from a text file";
+                run_two_stage("1_RUST_EXACT_G0",         p_rust,  0, false, 0.00f, 0);
+                run_two_stage("2_RUST_WARM60_ADD_0.12",  p_rust, 60, false, 0.12f, 0);
+                run_two_stage("3_RUST_WARM60_PROP_1.00", p_rust, 60, true,  1.00f, 0);
+                run_two_stage("4_PY_ADD_0.12_FROM_0",    p_py,    0, false, 0.12f, 0);
+            } else if (std::getenv("GLM5_SWEEP_PROP") != nullptr) {
+                struct Cfg { float a; int p; };
+                Cfg cfgs[] = {{0.50f, 0}, {0.75f, 0}, {1.00f, 0}, {1.00f, 2}, {1.50f, 2}};
+                for (const auto& c : cfgs) {
+                    printf("\n==================== SWEEP PROP alpha=%.2f protect=%d ====================\n", c.a, c.p);
+                    fflush(stdout);
+                    glm.sieve_prop = true;
+                    glm.sieve_gravity = c.a;
+                    glm.sieve_protect = c.p;
+                    run_one(prompt, n_gen);
+                }
             } else {
                 run_one(prompt, n_gen);
+            }
+            return 0;
+        }
+        if (probe.cfg.arch == "qwen35moe") {
+            gopt.mtp_k = glm_mtp_k;
+            auto q35_ptr = std::make_unique<yogo::Qwen35NextEngine>();
+            yogo::Qwen35NextEngine& q35 = *q35_ptr;
+            std::string pg24_p = !gopt.cold_e12_path.empty() ? gopt.cold_e12_path : e8;
+            if (!q35.load(gguf, pg24_p, gopt, q35_mtp_dense, q35_mtp_pg24)) return 1;
+            q35.enable_sieve = glm_sieve;
+            q35.sieve_gravity = glm_sieve_gravity;
+            q35.sieve_protect = (glm_sieve_protect >= 0) ? glm_sieve_protect : 0;
+            q35.mtp_rdte_tau = glm_mtp_rdte;
+
+            auto run_q35_one = [&](const std::string& ptxt, int max_new) {
+                q35.reset_state();
+                q35.reset_sieve();
+                q35.sieve_recording = q35.enable_sieve;
+                q35.stats = {};
+                bool in_thk = false;
+                std::vector<yogo::ChatMessage> msgs = {{"user", ptxt}};
+                std::vector<int> pids = glm_raw ? q35.tok.encode(ptxt)
+                    : q35.encode_qwen35_messages(msgs, glm_no_think ? "none" : effort, in_thk);
+                printf("\n[QWEN35] Prompt (%zu tok): %s\n", pids.size(), ptxt.substr(0, 120).c_str());
+                auto tp0 = std::chrono::steady_clock::now();
+                int next_tok = 0, pos = 0;
+                // Chunked B=4 prefill (4x faster TTFT with exact causal DeltaNet & GQA!)
+                for (size_t i = 0; i < pids.size(); ) {
+                    int chunk = std::min(4, (int)(pids.size() - i));
+                    int out_c[4] = {0};
+                    bool need_log = (i + chunk == pids.size());
+                    q35.forward_batch(pids.data() + i, chunk, pos, out_c, need_log, false);
+                    if (glm_mtp_k > 0 && q35.mtp_loaded) {
+                        for (int j = 0; j < chunk; ++j) {
+                            if (i + j + 1 < pids.size())
+                                q35.mtp_update_kv(pids[i + j + 1], q35.d_h_batch + (size_t)j * q35.D, pos + j);
+                        }
+                    }
+                    if (need_log) next_tok = out_c[chunk - 1];
+                    i += chunk; pos += chunk;
+                }
+                q35.sieve_recording = false;
+                if (q35.enable_sieve) q35.apply_prompt_sieve();
+                double pre_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+                uint64_t phv = q35.stats.hits_vault + q35.stats.hits_dyn;
+                uint64_t pht = phv + q35.stats.misses_ram;
+                printf("[Prefill] %zu tok | %.2f tok/s | TTFT %.1f ms | VRAM=%.1f%%\n\n[Output] ",
+                       pids.size(), pids.size() / std::max(1e-6, pre_ms / 1000.0), pre_ms,
+                       100.0 * phv / std::max<uint64_t>(1, pht));
+                fflush(stdout);
+
+                q35.stats = {};
+                auto tg0 = std::chrono::steady_clock::now();
+                int emitted = 0;
+                if (glm_mtp_k > 0 && q35.mtp_loaded) {
+                    int K = std::min(glm_mtp_k, yogo::Qwen35NextEngine::TSD_MAX_K);
+                    cudaSetDevice(q35.dev_fast);
+                    cudaMemcpyAsync(q35.d_mtp_h0, q35.d_h_last, (size_t)q35.D * 4, cudaMemcpyDeviceToDevice, q35.st_fast);
+                    int cur_tok = next_tok, rounds = 0, tot_d = 0, acc_d = 0;
+                    while (emitted < max_new && pos < gopt.max_ctx - K - 1) {
+                        if (cur_tok == 248046 || cur_tok == 248044) break;
+                        q35.save_gdn_ckpt();
+                        int vtoks[8]; vtoks[0] = cur_tok;
+                        float* hi = q35.d_mtp_h0; float* ho = q35.d_mtp_h1;
+                        int dt = cur_tok, K_eff = 0;
+                        for (int k = 0; k < K; ++k) {
+                            dt = q35.mtp_draft_step(dt, hi, ho, (pos - 1) + k);
+                            vtoks[k + 1] = dt;
+                            std::swap(hi, ho);
+                            K_eff = k + 1;
+                            if (glm_mtp_conf > 0.0f && q35.last_mtp_p1 < glm_mtp_conf) break;
+                        }
+                        int out_v[8];
+                        q35.forward_batch(vtoks, K_eff + 1, pos, out_v, true, true);
+                        int a = 0;
+                        while (a < K_eff && out_v[a] == vtoks[a + 1]) a++;
+                        if (a < K_eff) q35.replay_gdn_to(a);
+                        for (int j = 1; j <= a; ++j)
+                            q35.mtp_update_kv(vtoks[j], q35.d_h_batch + (size_t)(j - 1) * q35.D, pos + j - 1);
+                        cudaMemcpyAsync(q35.d_mtp_h0, q35.d_h_batch + (size_t)a * q35.D, (size_t)q35.D * 4, cudaMemcpyDeviceToDevice, q35.st_fast);
+                        rounds++; tot_d += K_eff; acc_d += a;
+                        bool eos = false;
+                        for (int j = 0; j <= a && emitted < max_new; ++j) {
+                            int te = vtoks[j];
+                            if (te == 248046 || te == 248044) { eos = true; break; }
+                            if (te == 248068) printf("<think>");
+                            else if (te == 248069) printf("</think>\n");
+                            else printf("%s", q35.tok.decode_token(te).c_str());
+                            fflush(stdout); emitted++;
+                        }
+                        if (eos) break;
+                        pos += (a + 1);
+                        cur_tok = out_v[a];
+                    }
+                    double g_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
+                    uint64_t hv = q35.stats.hits_vault + q35.stats.hits_dyn;
+                    uint64_t ht = hv + q35.stats.misses_ram;
+                    printf("\n[QWEN35-MTP K=%d] %d tok | %.2f tok/s | %.1f ms/tok | rounds=%d | avg=%.2f | acc=%.1f%% (%d/%d) | VRAM=%.1f%% (vault=%.1f%% dyn=%.1f%% ram=%.1f%%)\n",
+                           K, emitted, emitted / std::max(1e-6, g_s), 1000.0 * g_s / std::max(1, emitted),
+                           rounds, (double)emitted / std::max(1, rounds),
+                           100.0 * acc_d / std::max(1, tot_d), acc_d, tot_d,
+                           100.0 * hv / std::max<uint64_t>(1, ht),
+                           100.0 * q35.stats.hits_vault / std::max<uint64_t>(1, ht),
+                           100.0 * q35.stats.hits_dyn   / std::max<uint64_t>(1, ht),
+                           100.0 * q35.stats.misses_ram / std::max<uint64_t>(1, ht));
+                } else {
+                    int cur_tok = next_tok;
+                    for (int g = 0; g < max_new && pos < gopt.max_ctx - 1; ++g, ++pos) {
+                        if (cur_tok == 248046 || cur_tok == 248044) break;
+                        if (cur_tok == 248068) printf("<think>");
+                        else if (cur_tok == 248069) printf("</think>\n");
+                        else printf("%s", q35.tok.decode_token(cur_tok).c_str());
+                        fflush(stdout); emitted++;
+                        int nt = 0;
+                        q35.forward_batch(&cur_tok, 1, pos, &nt, true, false);
+                        cur_tok = nt;
+                    }
+                    double g_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
+                    uint64_t hv = q35.stats.hits_vault + q35.stats.hits_dyn;
+                    uint64_t ht = hv + q35.stats.misses_ram;
+                    printf("\n[QWEN35 B=1] %d tok | %.2f tok/s | %.1f ms/tok | VRAM=%.1f%% (vault=%.1f%% dyn=%.1f%% ram=%.1f%%)\n",
+                           emitted, emitted / std::max(1e-6, g_s), 1000.0 * g_s / std::max(1, emitted),
+                           100.0 * hv / std::max<uint64_t>(1, ht),
+                           100.0 * q35.stats.hits_vault / std::max<uint64_t>(1, ht),
+                           100.0 * q35.stats.hits_dyn   / std::max<uint64_t>(1, ht),
+                           100.0 * q35.stats.misses_ram / std::max<uint64_t>(1, ht));
+                }
+                fflush(stdout);
+            };
+
+            if (serve_port > 0) {
+                std::mt19937 rng((unsigned int)std::chrono::steady_clock::now().time_since_epoch().count());
+                std::string badge = "Qwen3.5-397B-A17B &middot; Zero-NVMe P-G24 + Sieve-Gravity";
+                if (glm_mtp_k > 0 && q35.mtp_loaded) badge += " + Regime-Flip MTP";
+                yogo::run_http_server(serve_port, [&](const yogo::ChatRequest& req, std::function<bool(const std::string&, bool)> on_tok, std::function<void(const yogo::ToolCall&)> on_tool) {
+                    (void)on_tool;
+                    bool in_think = false;
+                    auto pids = q35.encode_qwen35_messages(req.messages, req.reasoning_effort, in_think);
+                    if ((int)pids.size() >= gopt.max_ctx - 32) pids.resize(gopt.max_ctx - 32);
+                    q35.reset_state();
+                    q35.reset_sieve();
+                    q35.sieve_recording = q35.enable_sieve;
+                    q35.stats = {};
+                    int next_tok = 0;
+                    for (size_t i = 0; i < pids.size(); ) {
+                        int chunk = std::min(4, (int)(pids.size() - i));
+                        int out_c[4] = {0};
+                        bool need_log = (i + chunk == pids.size());
+                        q35.forward_batch(pids.data() + i, chunk, (int)i, out_c, need_log, false);
+                        if (glm_mtp_k > 0 && q35.mtp_loaded) {
+                            for (int j = 0; j < chunk; ++j) {
+                                if (i + j + 1 < pids.size())
+                                    q35.mtp_update_kv(pids[i + j + 1], q35.d_h_batch + (size_t)j * q35.D, (int)(i + j));
+                            }
+                        }
+                        if (need_log) next_tok = out_c[chunk - 1];
+                        i += chunk;
+                    }
+                    q35.sieve_recording = false;
+                    if (q35.enable_sieve) q35.apply_prompt_sieve();
+
+                    std::vector<int> recent;
+                    float eff_temp = (glm_temp > 0.0f) ? glm_temp : req.temperature;
+                    int32_t s_ids[32]; float s_probs[32];
+                    yogo::Glm5NextEngine::build_top32_dist(q35.last_top_val, q35.last_top_id, eff_temp, req.top_p, recent, 1.05f, s_ids, s_probs);
+                    next_tok = yogo::Glm5NextEngine::sample_dist32(s_ids, s_probs, rng);
+
+                    int cur_pos = (int)pids.size();
+                    int limit = std::min(req.max_tokens, gopt.max_ctx - cur_pos - 1);
+                    int generated = 0;
+                    if (glm_mtp_k > 0 && q35.mtp_loaded) {
+                        int K = std::min(glm_mtp_k, yogo::Qwen35NextEngine::TSD_MAX_K);
+                        cudaSetDevice(q35.dev_fast);
+                        cudaMemcpyAsync(q35.d_mtp_h0, q35.d_h_last, (size_t)q35.D * 4, cudaMemcpyDeviceToDevice, q35.st_fast);
+                        int cur_tok = next_tok;
+                        bool stop_gen = false;
+                        std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+                        while (generated < limit && cur_pos < gopt.max_ctx - K - 1 && !stop_gen) {
+                            if (cur_tok == 248046 || cur_tok == 248044) break;
+                            q35.save_gdn_ckpt();
+                            int vtoks[8]; vtoks[0] = cur_tok;
+                            int32_t q_ids[8][32]; float q_probs[8][32];
+                            std::vector<int> drec = recent; drec.push_back(cur_tok);
+                            if (drec.size() > 256) drec.erase(drec.begin());
+                            float* hi = q35.d_mtp_h0; float* ho = q35.d_mtp_h1;
+                            int dt = cur_tok, K_eff = 0;
+                            for (int k = 0; k < K; ++k) {
+                                q35.mtp_draft_step(dt, hi, ho, (cur_pos - 1) + k);
+                                yogo::Glm5NextEngine::build_top32_dist(q35.last_mtp_top_val, q35.last_mtp_top_id, eff_temp, req.top_p, drec, 1.05f, q_ids[k], q_probs[k]);
+                                dt = yogo::Glm5NextEngine::sample_dist32(q_ids[k], q_probs[k], rng);
+                                vtoks[k + 1] = dt; drec.push_back(dt);
+                                if (drec.size() > 256) drec.erase(drec.begin());
+                                std::swap(hi, ho); K_eff = k + 1;
+                                if (glm_mtp_conf > 0.0f && q35.last_mtp_p1 < glm_mtp_conf) break;
+                            }
+                            int out_v[8];
+                            q35.forward_batch(vtoks, K_eff + 1, cur_pos, out_v, true, true);
+                            std::vector<int> vrec = recent; vrec.push_back(vtoks[0]);
+                            if (vrec.size() > 256) vrec.erase(vrec.begin());
+                            int a = 0, next_s = out_v[0];
+                            for (int b = 0; b < K_eff; ++b) {
+                                int32_t p_ids[32]; float p_probs[32];
+                                yogo::Glm5NextEngine::build_top32_dist(q35.last_batch_top_val[b], q35.last_batch_top_id[b], eff_temp, req.top_p, vrec, 1.05f, p_ids, p_probs);
+                                int cand = vtoks[b + 1];
+                                float pt = 0.0f, qd = 0.0f;
+                                for (int i = 0; i < 32; ++i) { if (p_ids[i] == cand) pt = p_probs[i]; if (q_ids[b][i] == cand) qd = q_probs[b][i]; }
+                                bool acc = (eff_temp <= 1e-4f) ? (p_ids[0] == cand) : (pt >= qd || u01(rng) * std::max(1e-9f, qd) <= pt);
+                                if (acc) { a = b + 1; vrec.push_back(cand); if (vrec.size() > 256) vrec.erase(vrec.begin()); }
+                                else {
+                                    float rp[32], rs = 0.0f;
+                                    for (int i = 0; i < 32; ++i) {
+                                        float qi = 0.0f; for (int j = 0; j < 32; ++j) if (q_ids[b][j] == p_ids[i]) { qi = q_probs[b][j]; break; }
+                                        rp[i] = std::max(0.0f, p_probs[i] - qi); rs += rp[i];
+                                    }
+                                    if (eff_temp <= 1e-4f) next_s = p_ids[0];
+                                    else if (rs > 1e-9f) { for (int i = 0; i < 32; ++i) rp[i] /= rs; next_s = yogo::Glm5NextEngine::sample_dist32(p_ids, rp, rng); }
+                                    else next_s = yogo::Glm5NextEngine::sample_dist32(p_ids, p_probs, rng);
+                                    break;
+                                }
+                            }
+                            if (a == K_eff) {
+                                int32_t p_ids[32]; float p_probs[32];
+                                yogo::Glm5NextEngine::build_top32_dist(q35.last_batch_top_val[K_eff], q35.last_batch_top_id[K_eff], eff_temp, req.top_p, vrec, 1.05f, p_ids, p_probs);
+                                next_s = yogo::Glm5NextEngine::sample_dist32(p_ids, p_probs, rng);
+                            }
+                            if (a < K_eff) q35.replay_gdn_to(a);
+                            for (int j = 1; j <= a; ++j) q35.mtp_update_kv(vtoks[j], q35.d_h_batch + (size_t)(j - 1) * q35.D, cur_pos + j - 1);
+                            cudaMemcpyAsync(q35.d_mtp_h0, q35.d_h_batch + (size_t)a * q35.D, (size_t)q35.D * 4, cudaMemcpyDeviceToDevice, q35.st_fast);
+                            for (int j = 0; j <= a && generated < limit; ++j) {
+                                int te = vtoks[j];
+                                if (te == 248046 || te == 248044) { stop_gen = true; break; }
+                                if (te == 248068) in_think = true;
+                                else if (te == 248069) in_think = false;
+                                else {
+                                    std::string piece = q35.tok.decode_token(te);
+                                    if (!piece.empty() && !on_tok(piece, in_think)) { stop_gen = true; break; }
+                                }
+                                recent.push_back(te); if (recent.size() > 256) recent.erase(recent.begin());
+                                generated++; cur_pos++;
+                            }
+                            cur_tok = next_s;
+                        }
+                    } else {
+                        int cur_tok = next_tok;
+                        for (int g = 0; g < limit && cur_pos < gopt.max_ctx - 1; ++g) {
+                            if (cur_tok == 248046 || cur_tok == 248044) break;
+                            if (cur_tok == 248068) in_think = true;
+                            else if (cur_tok == 248069) in_think = false;
+                            else {
+                                std::string piece = q35.tok.decode_token(cur_tok);
+                                if (!piece.empty() && !on_tok(piece, in_think)) break;
+                            }
+                            recent.push_back(cur_tok); if (recent.size() > 256) recent.erase(recent.begin());
+                            int nt = 0;
+                            q35.forward_batch(&cur_tok, 1, cur_pos++, &nt, true, false);
+                            int32_t p_ids[32]; float p_probs[32];
+                            yogo::Glm5NextEngine::build_top32_dist(q35.last_top_val, q35.last_top_id, eff_temp, req.top_p, recent, 1.05f, p_ids, p_probs);
+                            cur_tok = yogo::Glm5NextEngine::sample_dist32(p_ids, p_probs, rng);
+                        }
+                    }
+                }, api_key, bind_all, gopt.max_ctx, "qwen3.5-397b-yogo", badge, "Qwen3.5-397B-A17B");
+                return 0;
+            }
+            if (std::getenv("QWEN35_PHASE_SWEEP") != nullptr) {
+                struct SweepCfg { const char* name; bool sieve; float grav; int mtp_k; int prot; };
+                SweepCfg cfgs[] = {
+                    {"0_STATIC_B1",       false, 0.00f, 0, 0},
+                    {"1_SIEVE_B1",        true,  0.00f, 0, 0},
+                    {"2_REGIME1_MTP3",    true,  0.00f, 3, 0},
+                    {"3_GRAV1.0_B1",      true,  1.00f, 0, 0},
+                    {"4_GRAV1.5_B1",      true,  1.50f, 0, 0},
+                    {"5_GRAV1.0_MTP3",    true,  1.00f, 3, 0},
+                    {"6_GRAV1.5_MTP3",    true,  1.50f, 3, 0},
+                    {"7_GRAV2.0_MTP3",    true,  2.00f, 3, 0},
+                    {"8_GRAV2.0_P2_MTP3", true,  2.00f, 3, 2},
+                };
+                struct PromptItem { const char* id; int mnew; const char* txt; };
+                PromptItem items[] = {
+                    {"C01_DIJKSTRA", 220, "Write a complete, standalone Python 3 function dijkstra(graph, start) using heapq that returns shortest distances from start to all nodes in a weighted directed graph (adjacency dict node -> list of (neighbor, weight)). Output ONLY the ```python code block."},
+                    {"C04_MERGE",    180, "Write a complete, standalone Python 3 function merge_intervals(intervals) that merges overlapping [start, end] intervals and returns the sorted merged list. Output ONLY the ```python code block."},
+                    {"R01_RUST",     420, "i need a rust program for scraping a website that takes targets from a text file"},
+                    {"L01_ESSAY",    300, "Explain the architectural trade-offs between B-Trees and LSM-Trees for write-heavy SSD databases, covering write amplification, read amplification, compaction strategies, and bloom filters in clear technical detail."}
+                };
+                for (const auto& c : cfgs) {
+                    printf("\n==================== PHASE_CFG %s (sieve=%d grav=%.2f mtp=%d prot=%d) ====================\n",
+                           c.name, (int)c.sieve, c.grav, c.mtp_k, c.prot);
+                    fflush(stdout);
+                    q35.enable_sieve  = c.sieve;
+                    q35.sieve_gravity = c.grav;
+                    q35.sieve_protect = c.prot;
+                    glm_mtp_k         = c.mtp_k;
+                    for (const auto& it : items) {
+                        printf("\n<<<PROMPT_START cfg=%s id=%s max_new=%d>>>\n", c.name, it.id, it.mnew); fflush(stdout);
+                        run_q35_one(it.txt, it.mnew);
+                        printf("\n<<<PROMPT_END cfg=%s id=%s>>>\n", c.name, it.id); fflush(stdout);
+                    }
+                }
+                return 0;
+            }
+            if (!glm_prompt_file.empty()) {
+                std::ifstream pf(glm_prompt_file);
+                std::string line; int pidx = 0;
+                while (std::getline(pf, line)) {
+                    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                    if (line.empty() || line[0] == '#') continue;
+                    size_t t1 = line.find('\t'), t2 = (t1 != std::string::npos) ? line.find('\t', t1 + 1) : std::string::npos;
+                    std::string id = (t1 != std::string::npos) ? line.substr(0, t1) : ("p" + std::to_string(pidx));
+                    int mnew = (t1 != std::string::npos && t2 != std::string::npos) ? atoi(line.substr(t1 + 1, t2 - t1 - 1).c_str()) : n_gen;
+                    std::string ptxt = (t2 != std::string::npos) ? line.substr(t2 + 1) : line;
+                    std::string unesc;
+                    for (size_t k = 0; k < ptxt.size(); ++k) {
+                        if (ptxt[k] == '\\' && k + 1 < ptxt.size() && ptxt[k + 1] == 'n') { unesc.push_back('\n'); ++k; }
+                        else unesc.push_back(ptxt[k]);
+                    }
+                    printf("\n<<<PROMPT_START id=%s max_new=%d>>>\n", id.c_str(), mnew); fflush(stdout);
+                    run_q35_one(unesc, mnew);
+                    printf("\n<<<PROMPT_END id=%s>>>\n", id.c_str()); fflush(stdout);
+                    pidx++;
+                }
+            } else {
+                run_q35_one(prompt, n_gen);
             }
             return 0;
         }

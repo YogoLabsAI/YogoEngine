@@ -1,2 +1,2 @@
 @echo off
-python "%~dp0yogo_cli.py" %*
+python "%~dp0yogo.py" %*
